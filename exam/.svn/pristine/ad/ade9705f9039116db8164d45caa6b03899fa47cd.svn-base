@@ -1,0 +1,840 @@
+# 后端接口设计说明书 —— 福建省建设执业资格考试报名综合服务平台
+
+> 文档性质：本接口文档依据 `spec/srs.md`、`spec/概要设计.md`、`spec/详细设计.md` 生成，遵循
+> **Spec-Kit + api-design 插件** 规范，100% 对齐现有前端 `gaia-registrant-exam-web` 的全部交互场景。
+> 机器可读契约见同目录 `spec/api.yaml`（OpenAPI 3.0.3，已通过语法与引用完整性校验）。
+>
+> 编写约束：不新增、不脑补、不扩展任何业务功能；所有接口与字段均可溯源至 SRS（FR/DR/DF/ERR）与详细设计。
+
+---
+
+## 文档控制
+
+| 项 | 内容 |
+|----|------|
+| 文档名称 | 后端接口设计说明书 |
+| 平台名称 | 福建省建设执业资格考试报名综合服务平台 |
+| 前端工程 | `gaia-registrant-exam-web`（部署 `http://192.168.171.72:5173/#/login`） |
+| 后端工程 | `gaia-registrant-exam`（核心业务 `registrant-exam-main`） |
+| 机器可读契约 | `spec/6.api.yaml`（OpenAPI 3.0.3） |
+| 接口总数 | 164 个业务接口 + 公共数据字典数据源 `/dict/**`（复用 common/dict 存量） |
+| 上游依据 | `spec/2.srs.md`、`spec/3.概要设计.md`、`spec/4.详细设计.md`、`spec/5.db-design.md`、`exam/dict-ddl.sql` |
+| 版本 | v1.2 |
+| 编制日期 | 2026-07-06 |
+
+> **v1.1 修订要点**：① 新增 §3.20「公共-数据字典数据源」，标注数据字典统一复用 `common/dict` 已实现模块（`DictController` 的 `/dict/**`，表 `T_DICT_TYPE`/`T_DICT_VALUE` 见 `exam/dict-ddl.sql`，固定不变），其历史 PUT/DELETE 属存量保留；② 修正字典码约束为「同库唯一、非强制大写正则」；③ 主管端系统管理字典配置（`/admin/dict/*`）即复用该模块能力。
+>
+> **v1.2 修订要点（人员主体重构）**：① `T_USER`（复用管理端，不可改）与数字身份平台登录用户 1:1，`T_USER.ID` 仅用于登录鉴权，**不作为业务考生id/申请人id**；② 新增 `T_PERSON` 考生业务主表（合并原 `T_PERSON_PROFILE`），`T_PERSON.ID` = 业务考生id/申请人id，`T_PERSON.USER_ID → T_USER.ID`（1:1）；③ 凡考生归属出入参统一使用 `personId`（= `T_PERSON.ID`），登录态额外返回 `userId`（登录账号）；「我的信息」等考生信息数据源均取自 `T_PERSON`。
+
+---
+
+## 1. 接口总则
+
+### 1.1 请求方式（RESTful 风格，仅 GET / POST）
+
+| 方法 | 适用场景 | 参数位置 |
+|------|----------|----------|
+| **GET** | 查询、详情、列表、导出/下载、模板下载 | query / path |
+| **POST** | 新增、编辑、删除、审核、发布、状态变更、提交、导入、绑定 | `application/json` 请求体；文件上传走 `multipart/form-data` |
+
+> 严格禁止 PUT/DELETE/PATCH（即便语义为更新/删除，也统一使用 POST）。
+> 存量 `common.DictController` 等历史接口含 PUT/DELETE，属已上线存量，保持原样，不在本文档范畴。
+
+### 1.2 端隔离与命名规范
+
+| 端 | 前缀 | 说明 |
+|----|------|------|
+| 个人端 | `/personal/**` | 经福建省数字身份认证平台 OAuth2.0 单点登录；所有数据操作限定「当前登录人本人」 |
+| 主管端 | `/admin/**` | 管理端账号密码（CAS）登录并模拟登录进入；可跨考生查询 |
+
+命名范式（概要设计 6.2）：
+
+| 操作类型 | 方法 | URL 范式 | 示例 |
+|----------|------|----------|------|
+| 列表查询 | GET | `/{端}/{资源}/list` | `/admin/exam-project/list` |
+| 详情查询 | GET | `/{端}/{资源}/detail` | `/admin/exam-project/detail` |
+| 新增/编辑 | POST | `/{端}/{资源}/save` | `/admin/exam-project/save` |
+| 删除 | POST | `/{端}/{资源}/delete` | `/admin/exam-subject/delete` |
+| 状态/动作 | POST | `/{端}/{资源}/{action}` | `/admin/exam-project/publish` |
+| 导入 | POST | `/{端}/{资源}/import` | `/admin/admit-ticket/import` |
+| 导出/下载 | GET | `/{端}/{资源}/export` | `/admin/payment-stats/export` |
+
+> **同业务两套独立接口，不可合并**：如通知公告个人端 `/personal/notice/*`（只读本人可见已发布）与
+> 主管端 `/admin/notice/*`（全量增删改/发布/批量删）物理隔离为两个 Controller。
+
+### 1.3 统一返回结构（SRS 8.1）
+
+所有接口返回统一结构 `Result<T>`：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {}
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `code` | int | 0=成功；非 0 见第 4 章错误码体系 |
+| `message` | string | 面向前端的提示文案 |
+| `data` | any | 业务数据；错误时可为 null 或含字段级错误明细 |
+
+### 1.4 统一分页
+
+- 入参：`pageNum`（默认 1）、`pageSize`（默认 10）。
+- 出参 `PageResult<T>`：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "list": [],
+    "total": 142,
+    "pageNum": 1,
+    "pageSize": 10
+  }
+}
+```
+
+### 1.5 鉴权与会话
+
+| 项 | 说明 |
+|----|------|
+| 个人端 | OAuth2.0 单点登录 → JWT + Redis 会话；请求头携带 `token` |
+| 主管端 | 管理端 CAS 会话（沿用 `registrant-exam-manage`，模拟登录进入） |
+| 未登录/失效 | 返回 `10401`，前端跳转登录页 |
+| 越权/端不匹配 | 返回 `10403`；个人端按 id 操作接口经 `@CheckLevelOwner(onlyCheckPersonal=true)` 强制本人范围 |
+| 人员主体 | `T_USER.ID`=登录账号id（仅鉴权，与数字身份平台登录用户 1:1）；登录成功按 `T_PERSON.USER_ID=T_USER.ID` 取得考生业务身份，`personId`=`T_PERSON.ID`。个人端业务出入参统一以 `personId` 标识考生，会话中同时保有 `userId`（登录账号）与 `personId`（业务考生）。 |
+
+Access Token 有效期为 30 分钟，Refresh Token 有效期为 60 分钟。业务接口收到已过期但仍可续期的
+Access Token 时返回 `3004`；前端使用缓存中的 Refresh Token 作为 `refreshToken` 参数调用
+`POST /security/refreshToken`，成功后整体替换两类令牌并重试原请求一次。
+
+| 错误码 | 含义 | 前端动作 |
+|:--:|------|----------|
+| `3001` | 登录凭证无效、Refresh Token 已过期、已退出或已撤销 | 清理当前端别登录缓存，跳转对应登录页 |
+| `3003` | 无权限 | 正常提示，不触发刷新 |
+| `3004` | Access Token 已过期，且 Redis 令牌对仍具备刷新资格 | 仅调用一次刷新接口，再重试原请求一次 |
+
+### 1.6 校验、脱敏与防重
+
+- **双重校验**：前端基础校验 + 后端 JSR-303（`@NotBlank/@NotNull/@Range/@Size/@Pattern` 等）+ Service 业务兜底；后端校验失败统一抛 `BusinessException(错误码, 文案)`，由全局 `GlobalExceptionHandle` 转 `Result`。
+- **脱敏**：列表出参中证件号码、手机号码脱敏（如 `1101**********1234`），落库存原值。
+- **防重提交**（`@RepeatSubmit`，概要 5.6）：报名提交、缴费下单、信息修改申请、成绩复核申请四类写接口强制。
+- **联动禁止缓存**（DF-02）：报名指标/级别专业科目/证明材料/考试文件/报名流程/缴费商户/复核窗口/证书邮寄区间等「主管端配置 → 个人端渲染」数据实时查库，无前置缓存。
+
+---
+
+## 2. 接口模块总览
+
+| # | 模块 | 端 | 前缀 | FR | 接口数 |
+|---|------|----|------|----|:--:|
+| 0 | 公共-认证 | 公共 | `/personal/auth` | FR-AUTH-01~04 | 4 |
+| 1 | 报名入口 | 个人 | `/personal/home` | FR-PH-01~06 | 6 |
+| 2 | 报名详情流程 | 个人 | `/personal/registration` | FR-REG-01~08 | 18 |
+| 3 | 我的资料 | 个人 | `/personal/profile` | FR-PROFILE-01~03 | 4 |
+| 4 | 成绩与复核 | 个人 | `/personal/score` | FR-SCORE-01~04 | 4 |
+| 5 | 纸质证书邮寄 | 个人 | `/personal/paper-cert-mail` | FR-CERT-01~02 | 2 |
+| 6 | 通知公告 | 个人 | `/personal/notice` | FR-NOTICE-P-01 | 3 |
+| 7 | 机考模拟 | 个人 | `/personal/mock-exam` | FR-MOCK-01 | 1 |
+| 8 | 考试项目管理 | 主管 | `/admin/exam-project` | FR-EP-01~06 | 7 |
+| 9 | 项目配置 | 主管 | `/admin/{exam-file,reg-indicator,reg-process,exam-subject,level-major,proof-config}` | FR-CFG-* | 29 |
+| 10 | 报名信息管理 | 主管 | `/admin/reg-info` | FR-RI-01~05 | 7 |
+| 11 | 信息修改设置与受理 | 主管 | `/admin/info-modify-*` | FR-IMS-01/FR-IMA-01 | 6 |
+| 12 | 统计 | 主管 | `/admin/{reg-stats,payment-stats}` | FR-STAT-REG/PAY-01 | 8 |
+| 13 | 准考证管理 | 主管 | `/admin/admit-ticket` | FR-AT-01~02 | 4 |
+| 14 | 成绩管理 | 主管 | `/admin/{score-entry,score-review}` | FR-SE/SR-* | 10 |
+| 15 | 考后核查 | 主管 | `/admin/{check-project,post-exam-check}` | FR-PEC-S/Q-01 | 10 |
+| 16 | 证书管理 | 主管 | `/admin/{cert-data,mail-application,ecert-push}` | FR-CD/MA/EP-PUSH-01 | 11 |
+| 17 | 黑名单与历史资料解锁 | 主管 | `/admin/{violation,blacklist,clear-archive}` | FR-VIO/BL/CA-01 | 8 |
+| 18 | 系统管理 | 主管 | `/admin/{indicator-lib,dict,payment-merchant,cert-rule,operation-log}` | FR-SI/DICT/PM/CRC/LOG-01 | 18 |
+| 19 | 通知公告管理 | 主管 | `/admin/notice` | FR-NOTICE-A-01 | 5 |
+| 20 | 公共-数据字典数据源 | 公共 | `/dict/**` | FR-DICT-01（复用 common/dict） | 复用存量 |
+
+> 主管端账号密码登录、机构/用户/角色/权限组/URL/栏目/模拟登录由 `registrant-exam-manage` 已上线模块承载，沿用既有实现，本文档不重新设计。
+> 数据字典（性别/民族/证件类型/项目类型/层级/公告类型/科目性质/地区等）统一复用 `common/dict` 已实现模块，接口见 §3.20。
+
+---
+
+## 3. 接口明细
+
+> 下列表格列出：接口名称、方法、路径、权限、功能描述与关键校验/错误码。
+> 完整请求参数（必传/类型/校验规则）与响应结构体见 `spec/api.yaml` 对应 `operation` 与 `components.schemas`；
+> 本章对核心写接口补充字段级校验表与成功/失败示例（见第 5 章）。
+
+### 3.0 公共-认证（FR-AUTH-01~04）
+
+| 接口 | 方法 | 路径 | 权限 | 描述 |
+|------|:--:|------|------|------|
+| 获取OAuth2授权地址 | GET | `/personal/auth/authorize-url` | 公开 | 返回数字身份认证平台授权跳转 URL（FR-AUTH-02） |
+| 认证回调 | GET | `/personal/auth/callback` | 公开 | 校验回调、提取身份证号匹配 `T_USER.USER_IDCARD`，建立会话（FR-AUTH-04）；未匹配→20002 |
+| 无感续期 | POST | `/security/refreshToken` | 公开 | 参数 `refreshToken` 传 Refresh Token；3004 后换取新 Access/Refresh Token，3001 则退出登录 |
+| 当前登录人 | GET | `/personal/auth/current` | 登录 | 返回当前会话用户与端别 |
+| 退出登录 | POST | `/personal/auth/logout` | 登录 | 销毁会话 |
+
+### 3.1 个人端-报名入口（FR-PH-01~06）
+
+| 接口 | 方法 | 路径 | 权限 | 描述 / 关键校验 |
+|------|:--:|------|------|------|
+| 我的报名记录 | GET | `/personal/home/reg-records` | 本人 | 当前年度、考生可见记录；资格校验通过创建的待填写记录立即展示；已编排显示「报名成功」；证件号脱敏 |
+| 当前可报名 | GET | `/personal/home/registrable` | 本人 | 已发布+报名开放期+可报名项目；已创建待填写记录的项目不再返回 |
+| 开始报考资格校验 | POST | `/personal/home/start-apply` | 本人 | 增项资格校验；通过后创建/复用待填写报名记录；未缴费状态为「未报名」；不符→40001；项目已结束→30001 |
+| 信息修改申请提交 | POST | `/personal/home/info-modify/apply` | 本人+防重 | 记录须 SUCCESS/ARRANGED 且 hasModifyConfig=true 且开放期；未开放→50001 |
+| 信息修改历史/详情 | GET | `/personal/home/info-modify/history` | 本人 | 申请记录及明细（原值/新值/审核结论） |
+| 准考证预览 | GET | `/personal/home/admit-ticket/preview` | 本人 | 返回历史兼容预览数据；未生成/不在打印期→40005 |
+| 下载准考证 PDF | GET | `/personal/home/admit-ticket/download` | 本人 | 服务端校验发布及打印窗口，以主管端同一模板生成正式 PDF |
+
+### 3.2 个人端-报名详情流程（FR-REG-01~08）★核心
+
+| 接口 | 方法 | 路径 | 权限 | 描述 / 关键校验 |
+|------|:--:|------|------|------|
+| 报考简章（须知） | GET | `/personal/registration/notice-file` | 本人 | 读「考试文件-须知」正文+附件（实时无缓存，9.1） |
+| 考生承诺 | GET | `/personal/registration/commitment` | 本人 | 读「承诺书」正文 + 本人 signatureUrl |
+| 报名流程步骤与办理时间 | GET | `/personal/registration/processes` | 本人 | 读「报名流程设置」的步骤名称、排序与办理时间（实时无缓存） |
+| 填报渲染配置与回显 | GET | `/personal/registration/info` | 本人 | 按报名指标类别动态渲染；`FormFieldVO.fieldName` 指向个人资料同步字段；身份字段只读（DF-01）；回显 `T_REG`、`T_REG_INDICATOR_VALUE`、`T_REG_SUBJECT` 正式快照 |
+| 保存报考信息 | POST | `/personal/registration/info/save` | 本人 | 在“下一步”整页保存：`T_REG` 的级别、专业、报名地区、考区、考试形式及 `T_REG_INDICATOR_VALUE`、`T_REG_SUBJECT`；报名地区与考区允许跨市独立选择，但均须为 `FJ_CITY` 九个福建地级市；只读身份字段忽略写入 |
+| 专业验证 | POST | `/personal/registration/major-verify` | 本人 | 校验专业与学历；未通过禁止保存→40002 |
+| 三级联动-启用级别 | GET | `/personal/registration/linkage/levels` | 本人 | 级别下拉=启用级别 |
+| 三级联动-绑定专业 | GET | `/personal/registration/linkage/majors` | 本人 | 选级别过滤专业 |
+| 三级联动-必选/可选科目 | GET | `/personal/registration/linkage/subjects` | 本人 | 必选默认勾选不可取消（selected/fixed=true） |
+| 三级联动-汇总缴费金额 | POST | `/personal/registration/linkage/fee/calc` | 本人 | 后端重算总额（防篡改基准） |
+| 报考条件查询 | GET | `/personal/registration/proof-conditions` | 本人 | 非考全科按级别筛选；考全科返回空 |
+| 加载材料项 | GET | `/personal/registration/materials` | 本人 | 按 `regId` 和当前报考条件加载材料项，并回显已保存附件 |
+| 保存材料上传记录 | POST | `/personal/registration/materials/save` | 本人 | 校验必传/格式/大小/份数；越界→40003；含项目业绩 |
+| 报名表打印 | GET | `/personal/registration/reg-form/print` | 本人 | 系统生成 PDF（GridFS） |
+| 信息确认回显 | GET | `/personal/registration/confirm-info` | 本人 | 回显基本+报考信息 |
+| 报名成功只读详情 | GET | `/personal/registration/readonly-detail` | 本人 | 一次返回流程、简章、承诺冻结签名、报名信息、科目、材料、业绩和缴费结果；仅支持前端只读分步浏览，不调用待填写草稿接口 |
+| 提交报名 | POST | `/personal/registration/submit` | 本人+防重+事务 | OP-REG-01；前置未满足→40002；状态不符→30001；进度 待填写→待缴费 |
+| 缴费下单 | POST | `/personal/registration/pay/create` | 本人+防重+事务 | OP-REG-02；金额不匹配→40004；下单失败→90001 |
+| 查询缴费结果 | GET | `/personal/registration/pay/result` | 本人 | 查询本地订单支付状态 |
+
+### 3.3 个人端-我的资料（FR-PROFILE-01~03）
+
+| 接口 | 方法 | 路径 | 权限 | 描述 / 关键校验 |
+|------|:--:|------|------|------|
+| 我的信息查询 | GET | `/personal/profile/info` | 本人 | 数据源 `T_PERSON`（按 `USER_ID=当前登录账号` 定位，返回 `personId=T_PERSON.ID`）；`photoUrl`、`signatureUrl` 返回可直接回显的 Base64 data URL；身份字段只读；民族为空须补填 |
+| 保存可编辑信息 | POST | `/personal/profile/info/save` | 本人 | 仅性别/民族/邮箱/地区/通讯地址；身份字段忽略（DF-01） |
+| 上传证件照 | POST | `/personal/profile/photo/upload` | 本人 | JPG、≤5MB；老考生锁定需解锁；越界→40003 |
+| 上传手写签名 | POST | `/personal/profile/signature/upload` | 本人 | JPG/PNG、≤5MB；提交后默认锁定；越界→40003 |
+
+### 3.4 个人端-成绩与复核（FR-SCORE-01~04）★核心
+
+| 接口 | 方法 | 路径 | 权限 | 描述 / 关键校验 |
+|------|:--:|------|------|------|
+| 成绩查询 | GET | `/personal/score/list` | 本人 | 已发布成绩；后端返回项目类型中文、报考专业与级别中文快照、准考证号；已取消淡化展示 |
+| 成绩详情 | GET | `/personal/score/detail` | 本人 | 已取消返回取消信息并隐藏复核操作 |
+| 申请复核 | POST | `/personal/score/review/apply` | 本人+防重 | 不合格+在窗口+允许复核+未申请；理由≤2000字；不满足→60002 |
+| 复核详情 | GET | `/personal/score/review/detail` | 本人 | mode=apply/result；后端返回项目类型中文、准考证号及本次申请复核的科目成绩明细 |
+
+### 3.5 个人端-纸质证书邮寄（FR-CERT-01~02）
+
+| 接口 | 方法 | 路径 | 权限 | 描述 / 关键校验 |
+|------|:--:|------|------|------|
+| 邮寄资格查询 | GET | `/personal/paper-cert-mail/list` | 本人 | 过滤「不可申请」；返回可申请邮寄日期区间 |
+| 邮寄信息提交 | POST | `/personal/paper-cert-mail/apply` | 本人+防重 | 状态可申请且在闭区间内；收件人/电话/地址必填；不满足→50001 |
+
+### 3.6 个人端-通知公告（FR-NOTICE-P-01）
+
+| 接口 | 方法 | 路径 | 权限 | 描述 |
+|------|:--:|------|------|------|
+| 公告列表 | GET | `/personal/notice/list` | 本人 | 已发布、对当前考生可见；类型筛选/标题搜索 |
+| 未读数 | GET | `/personal/notice/unread-count` | 本人 | 返回未读公告数 |
+| 公告详情（标记已读） | GET | `/personal/notice/detail` | 本人 | 打开记为已读（幂等）；附件下载前端为提示态 |
+
+### 3.7 个人端-机考模拟（FR-MOCK-01）
+
+| 接口 | 方法 | 路径 | 权限 | 描述 |
+|------|:--:|------|------|------|
+| 机考模拟入口 | GET | `/personal/mock-exam/entry` | 本人 | 按 `FJ_CITY` 地市+类型；`examType` 为 `ERJZ`（二级建造师）或 `ERZJ`（二级造价工程师），返回启用配置的跳转地址 |
+
+### 3.8 主管端-考试项目管理（FR-EP-01~06）★核心
+
+| 接口 | 方法 | 路径 | 权限 | 描述 / 关键校验 |
+|------|:--:|------|------|------|
+| 项目列表 | GET | `/admin/exam-project/list` | 主管 | 排序：定制中最前→创建时间降序→发布时间降序；返回 `merchantName`、`statusText` 及 `updateTime` 供列表中文展示和最新更新时间回显 |
+| 项目详情 | GET | `/admin/exam-project/detail` | 主管 | — |
+| 新增/编辑 | POST | `/admin/exam-project/save` | 主管 | 编辑仅定制中可改基本信息；商户按类型自动关联禁编辑 |
+| 发布 | POST | `/admin/exam-project/publish` | 主管 | 仅定制中可发布→30001；发布后 6 配置 Tab 锁定→30002 |
+| 设置状态 | POST | `/admin/exam-project/set-status` | 主管 | 目标态不可选已发布；已发布→报名结束可用于提前结束报名；原因必填(≤100字)；非法流转→30001/10003 |
+| 复制项目 | POST | `/admin/exam-project/copy` | 主管 | 名称追加「（副本）」，新项目=定制中 |
+| 删除项目 | POST | `/admin/exam-project/delete` | 主管 | 已发布拒绝删除→30001 |
+
+**项目状态机**（详细设计 0.6.1）：`定制中 →(发布) 已发布 →(报名截止时间自动流转/设状态提前结束) 报名结束 → 考后核查中 → 核查完成 → 已关闭`；自动任务每分钟仅处理仍为“已发布”且报名截止时间已到的项目。
+目标态**不可选「已发布」**；已发布不可编辑基本信息、不可删除。
+
+### 3.9 主管端-项目配置（FR-CFG-*，写操作要求项目「定制中」，已发布→30002）
+
+**考试文件管理（FR-CFG-FILES-01）**
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 列表 | GET | `/admin/exam-file/list` | 按项目查询；返回 `fileTypeText`（中文文件类型）及创建时间，管理端列表按 `yyyy-mm-dd` 展示 |
+| 详情 | GET | `/admin/exam-file/detail` | — |
+| 保存 | POST | `/admin/exam-file/save` | 文件类型仅 `NOTICE`/`COMMITMENT`（大小写归一化）；同项目同类型唯一→30003；附件≤5→30005、单个≤10MB |
+| 删除 | POST | `/admin/exam-file/delete` | — |
+
+**报名指标管理（FR-CFG-IND-01）**
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 列表 | GET | `/admin/reg-indicator/list` | 返回项目展示规则及指标库只读来源字段 `indicatorName`、`fieldName` |
+| 保存 | POST | `/admin/reg-indicator/save` | 请求体字段为 `items`；指标 ID 必须来自启用的系统指标库；失败时返回具体指标名称与字段名；至少 1 个指标→80001；基础指标不可修改；select 须配字典类型；非定制中项目→30002 |
+| 修改单条 | POST | `/admin/reg-indicator/update` | 请求体为 `projectId`、`item`；仅更新 `item.id` 指定且归属该项目的记录，不删除或重建其他报名指标；非定制中项目→30002 |
+| 引用上期 | POST | `/admin/reg-indicator/quote-last` | 二次确认覆盖当前；请求体仅传 `projectId`，服务端按当前项目类型和创建时间自动定位上一期；非定制中项目→30002 |
+| 报名表预览 | GET | `/admin/reg-indicator/preview` | — |
+
+**报名流程设置（FR-CFG-PROC-01）**
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 列表 | GET | `/admin/reg-process/list` | 7 固定活动 |
+| 保存 | POST | `/admin/reg-process/save` | 7 活动固定不可增删；时间起<止 |
+| 单条更新 | POST | `/admin/reg-process/update` | 仅更新指定活动；活动编码不可修改；时间起<止 |
+| 引用上期 | POST | `/admin/reg-process/quote-last` | — |
+| 批量设置时间 | POST | `/admin/reg-process/batch-time` | — |
+
+**考试科目设置（FR-CFG-SUBJ-01）**
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 列表 | GET | `/admin/exam-subject/list` | 返回 `merchantName`，列表收费商户展示中文名称 |
+| 标准科目选项 | GET | `/admin/exam-subject/standard-options` | 按 `PROJECT_TYPE` 映射基础 `CERT_TYPE`，返回证书规则去重取证科目及项目类型字典 `MAPPING_KEY` 编码前缀；增项项目映射主项目证书类型 |
+| 保存 | POST | `/admin/exam-subject/save` | `standardName` 必填、`showName` 和考试起止时间非必填；`subjectNature` 传 `SUBJECT_NATURE` 字典键（`PUBLIC/MAJOR`）；标准科目必须来自对应证书规则；科目代码由服务端按 `MAPPING_KEY` 自动生成并校验同项目唯一（客户端传值忽略）；仅在两个考试时间均有值时校验开始<结束→10002；收费商户自动回填禁编辑 |
+| 删除 | POST | `/admin/exam-subject/delete` | 已报考科目不可删（可停用）→30004 |
+| 批量启停用 | POST | `/admin/exam-subject/batch-status` | — |
+| 引用上期 | POST | `/admin/exam-subject/quote-last` | 仅传当前 `projectId`；服务端按同项目类型自动定位最近上期，并以当前项目收费商户覆盖 |
+
+**级别专业设置（FR-CFG-LM-01）**
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 级别列表 | GET | `/admin/level-major/levels` | 返回系统生成的 `levelCode` 和 `rollingYears`，供列表展示及编辑回显 |
+| 保存级别 | POST | `/admin/level-major/level/save` | 成绩滚动年限仅考全科且项目开启滚动 |
+| 删除级别 | POST | `/admin/level-major/level/delete` | 须先删该级别下所有专业→30004 |
+| 引用上期级别 | POST | `/admin/level-major/level/quote-last` | 仅传当前 `projectId`；按同项目类型自动定位最近上期并覆盖复制级别配置 |
+| 专业列表 | GET | `/admin/level-major/majors` | 按级别 |
+| 保存专业 | POST | `/admin/level-major/major/save` | 同级别专业名不可重复→30003；绑定必选/可选科目 |
+| 删除专业 | POST | `/admin/level-major/major/delete` | 已被报考的专业不可删→30004 |
+| 引用上期专业 | POST | `/admin/level-major/major/quote-last` | 仅传当前 `levelId`；按同级别类型引用上期专业，科目按标准科目名称（无标准名称时按科目代码）映射后覆盖复制 |
+
+**证明材料配置（FR-CFG-PM-01）**
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 报考条件列表 | GET | `/admin/proof-config/conditions` | — |
+| 保存报考条件 | POST | `/admin/proof-config/condition/save` | 条件代码自动生成(MS/ZX)；适用级别取当前项目且排除考全科；免试/增项必须为考生可识别的具体条件→10003 |
+| 删除报考条件 | POST | `/admin/proof-config/condition/delete` | 被引用条件不可删→30004 |
+| 证明材料列表 | GET | `/admin/proof-config/materials` | 返回材料说明及关联报考条件 |
+| 保存证明材料 | POST | `/admin/proof-config/material/save` | 保存材料说明；报名申请表固定系统生成；至少关联一个报考条件；份数1~20、大小1~50MB→10002 |
+| 移动证明材料 | POST | `/admin/proof-config/material/move` | `UP`/`DOWN` 与相邻材料原子交换排序；首尾移动不改变顺序 |
+| 删除证明材料 | POST | `/admin/proof-config/material/delete` | 默认报名表材料不可删→30004 |
+
+### 3.10 主管端-报名信息管理（FR-RI-01~05）
+
+| 接口 | 方法 | 路径 | 权限 | 描述 / 关键校验 |
+|------|:--:|------|------|------|
+| 报名信息查询 | GET | `/admin/reg-info/list` | 主管(跨人) | 姓名、证件号和报名进度分别筛选；仅报名成功/已编排；返回报考专业、考试级别、报名地区中文名和报名时间；标注新/老考生；证件号脱敏 |
+| 报名信息详情 | GET | `/admin/reg-info/detail` | 主管 | — |
+| 基本信息修改 | POST | `/admin/reg-info/base-info/update` | 主管 | 进度=报名成功且 scorePublished=false；成绩已出→50003 |
+| 材料业绩修改 | POST | `/admin/reg-info/material-perf/update` | 主管 | 至少一项业绩；成绩已出→50003 |
+| 替换专业 | POST | `/admin/reg-info/replace-major` | 主管 | 科目按新专业规则重置 |
+| 订单明细查询 | GET | `/admin/reg-info/order-detail` | 主管 | 返回收费商户、订单状态的中文展示字段及报名时保存的报考科目明细 |
+| 打印报名表 | GET | `/admin/reg-info/reg-form/print` | 主管 | PDF |
+
+### 3.11 主管端-信息修改设置与受理（FR-IMS-01 / FR-IMA-01）★核心
+
+| 接口 | 方法 | 路径 | 权限 | 描述 / 关键校验 |
+|------|:--:|------|------|------|
+| 设置列表 | GET | `/admin/info-modify-setting/list` | 主管 | — |
+| 保存设置 | POST | `/admin/info-modify-setting/save` | 主管 | 自动审核类型个人申请自动通过（系统自动审核） |
+| 引用上期 | POST | `/admin/info-modify-setting/quote-last` | 主管 | — |
+| 申请查询 | GET | `/admin/info-modify-accept/list` | 主管 | 按报名序号/姓名/证件号/是否老生/修改类型/审核状态 |
+| 申请详情 | GET | `/admin/info-modify-accept/detail` | 主管 | — |
+| 审核（逐字段结论） | POST | `/admin/info-modify-accept/audit` | 主管 | 须未审核→30001；结论必选→50002；仅 PASS/NO_NEED 字段回写报名信息（DF-04） |
+
+**信息修改状态机**：`未审核 →(审核) 审核通过/审核不通过`；自动审核类型提交即「无需审核」。
+
+### 3.12 主管端-统计（FR-STAT-REG-01 / FR-STAT-PAY-01）
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 报名统计汇总 | GET | `/admin/reg-stats/summary` | 按报考级别、报考专业（中文名称）统计报考/缴费/未缴费；`levelText`、`majorText` 可独立模糊筛选 |
+| 报名统计明细 | GET | `/admin/reg-stats/detail` | 当前项目按地市、报考级别、报考专业和报考科目汇总；级别、专业、科目、地市均由后端返回中文，缴费率 = 缴费人数 / 报考人数 |
+| 报名统计导出 | GET | `/admin/reg-stats/export` | 下载当前项目 Excel，包含报名情况、按地市、按专业、按科目四个工作表 |
+| 缴费信息列表 | GET | `/admin/payment-stats/list` | 排序 未支付→重复缴费→已缴费 |
+| 缴费统计汇总 | GET | `/admin/payment-stats/summary` | 基于全量：总金额/已缴费/未支付/重复缴费 |
+| 缴费统计导出 | GET | `/admin/payment-stats/export` | Excel |
+| 导出重复缴费订单 | GET | `/admin/payment-stats/export-duplicate` | Excel |
+| 未支付订单刷新 | GET | `/admin/payment-stats/refresh-unpaid` | 查支付渠道回写；渠道失败→90001 |
+
+### 3.13 主管端-准考证管理（FR-AT-01~02）
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 准考证列表 | GET | `/admin/admit-ticket/list` | 回显姓名、科目、科目时间、考点、考场、座位号、导入时间、打印状态和发布状态；支持按科目、科目时间、考点、考场、姓名、证件号码（精确匹配）、打印状态独立筛选，不含准考证类型与 keyword 筛选；发布状态按项目发布记录返回 |
+| 导出所有考生准考证信息 | GET | `/admin/admit-ticket/export` | 按当前项目返回全部准考证信息，前端生成 CSV 文件 |
+| 在线预览考生准考证 | GET | `/admin/admit-ticket/preview` | 按项目和准考证记录返回可内嵌 PDF；未发布时添加“预览”水印 |
+| 下载导入模板 | GET | `/admin/admit-ticket/template` | Excel 模板 |
+| 准考证导入 | POST | `/admin/admit-ticket/import` | 仅 xlsx/xls→40003 |
+| 发布并设打印时间 | POST | `/admin/admit-ticket/publish` | 打印时间必填→10001、截止>开始→10002；无数据→40005；发布后进度 SUCCESS→ARRANGED |
+| 查询打印时间 | GET | `/admin/admit-ticket/print-window` | 回显当前项目已保存的打印窗口；未设置时返回空时间 |
+| 保存打印时间 | POST | `/admin/admit-ticket/print-window` | 新增或更新窗口，不发布准考证、不改变报名进度；开始和截止必填且截止>开始 |
+
+### 3.14 主管端-成绩管理（FR-SE-01~03 / FR-SR-01~02）
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 成绩查询 | GET | `/admin/score-entry/list` | 默认不显示；考期、项目名称、项目类型、姓名、证件号码、发布状态至少筛选一项；返回项目与报名中文快照 |
+| 下载成绩模板 | GET | `/admin/score-entry/template` | Excel |
+| 成绩导入 | POST | `/admin/score-entry/import` | — |
+| 查询合格线考期项目绑定 | GET | `/admin/score-entry/pass-line/bindings` | 考期选定后自动回显绑定项目名称；兼容已导入成绩带考期、项目表未回填考期的历史数据 |
+| 查询合格线分析 | GET | `/admin/score-entry/pass-line/analysis` | 往期参考；本期按机考/纸考返回真实分数分布 |
+| 设置合格线 | POST | `/admin/score-entry/pass-line/save` | 0~150→60003；按科目名称批量回写各科合格线和是否合格（DF-06） |
+| 查询可发布考期 | GET | `/admin/score-entry/publish/terms` | 仅全未发布的非取消成绩考期；返回待发布数及未录入数 |
+| 发布成绩 | POST | `/admin/score-entry/publish` | 整个考期批量发布；所有非取消记录须全部录入→60004；已发布或部分发布考期不可选 |
+| 查询可撤销考期 | GET | `/admin/score-entry/unpublish/terms` | 仅包含已发布成绩的考期；返回已发布数量 |
+| 撤销发布 | POST | `/admin/score-entry/unpublish` | 整个考期批量撤销全部已发布记录；撤销后考生端不可查，直至重新发布 |
+| 取消成绩 | POST | `/admin/score-entry/cancel` | 原因必填→10001；保留原始标记已取消（DF-05） |
+| 设置可复核科目 | POST | `/admin/score-review/reviewable-subjects/save` | 前置考期=报名结束；控制个人端复核窗口 |
+| 查询可设置复核考期 | GET | `/admin/score-review/reviewable-subjects/terms` | 仅返回至少关联一个报名结束项目的考期；同考期去重 |
+| 查询考期复核科目 | GET | `/admin/score-review/reviewable-subjects?examTerm={examTerm}` | 返回该考期所有报名结束项目的已启用科目，以及已保存的勾选和申请时间 |
+| 复核申请列表 | GET | `/admin/score-review/list` | 支持项目类型、考期、准考证号、姓名、证件号码、复核科目、处理状态（未处理/已处理）及核查结果筛选；返回对应展示字段 |
+| 登记并发布复核结果 | POST | `/admin/score-review/register-publish` | 复核成绩0~150→60003；核查结果必选→70001；处理状态→已处理 |
+
+**成绩发布状态机**：`未发布 ⇄ 已发布（发布/撤销）`；`未发布|已发布 →(取消) 已取消（保留原始，DF-05）`。
+
+### 3.15 主管端-考后核查（FR-PEC-S-01 / FR-PEC-Q-01）
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 检查项目列表 | GET | `/admin/check-project/list` | 支持 projectType、projectName、status 服务端筛选；返回考试项目快照、合格人数、已拖入人数及流程摘要 |
+| 添加/修改检查项目 | POST | `/admin/check-project/save` | 自定义分数区间须最低≤最高→70002 |
+| 设置流程环节 | POST | `/admin/check-project/flow/save` | 每个 `FJ_CITY` 报名地区≥1 环节→70002；区域进行中后锁定 |
+| 批量设置流程 | POST | `/admin/check-project/batch-flow` | 须先勾选项目 |
+| 批量保存区域流程 | POST | `/admin/check-project/flow/batch-save` | 与批量设置流程同一请求契约，保留兼容入口 |
+| 核查人员查询 | GET | `/admin/post-exam-check/list` | `areaCode` 仅接收 `FJ_CITY` 福建报名地市编码（不含平潭） |
+| 核查审核 | POST | `/admin/post-exam-check/audit` | 结果（通过/不通过/退回补正）必选→70001；按 CHECK_STEP_FLOW 流转 |
+| 退回本环节 | POST | `/admin/post-exam-check/return` | — |
+| 一键核查通过 | POST | `/admin/post-exam-check/one-click-pass` | 需确认 |
+| 设置核查时间 | POST | `/admin/post-exam-check/set-time` | — |
+| 核查数据导出 | GET | `/admin/post-exam-check/export` | Excel |
+
+**核查流转状态机**：`待建设局审核 → 待人社局审核 → 资格核查通过`；任一不通过→`核查不通过`；退回补正→考生补材料；项目核查全部结束隔天生成资格证书（DF-07）。
+
+### 3.16 主管端-证书管理（FR-CD-01 / FR-MA-01 / FR-EP-PUSH-01）
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 证书数据列表 | GET | `/admin/cert-data/list` | — |
+| 编辑证书数据 | POST | `/admin/cert-data/save` | 全字段必填；邮寄日期闭区间精确到秒、结束>开始→70003 |
+| 下载证书模板 | GET | `/admin/cert-data/template` | Excel |
+| 导入证书数据 | POST | `/admin/cert-data/import` | UI 预留/逻辑待实现 |
+| 邮寄申请列表 | GET | `/admin/mail-application/list` | 只读查询个人端邮寄申请 |
+| 邮寄申请导出 | GET | `/admin/mail-application/export` | UI 预留/逻辑待实现 |
+| 电子证照推送列表 | GET | `/admin/ecert-push/list` | — |
+| 编辑证书信息 | POST | `/admin/ecert-push/edit` | — |
+| 重新推送 | POST | `/admin/ecert-push/repush` | 失败/存量待推送；失败→90001 |
+| 注销证书 | POST | `/admin/ecert-push/cancel` | 证书状态→注销 + 推送状态→未推送并纳入定时重推（DF-08） |
+| 查看推送日志 | GET | `/admin/ecert-push/log` | — |
+
+**电子证照推送状态机**：`未推送/存量待推送/推送失败 →(重推) 推送成功`；`推送成功 →(注销) 未推送`（DF-08）。
+
+### 3.17 主管端-黑名单与历史资料解锁（FR-VIO-01 / FR-BL-01 / FR-CA-01）
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 违纪查询 | GET | `/admin/violation/list` | 支持姓名、证件号（精确匹配）、考期、类型和处理状态组合筛选；返回项目类型中文、准考证号、违纪类型中文和处理类型中文 |
+| 处理违纪 | POST | `/admin/violation/process` | 仅「未处理」可处理→30001；虚假学历供核查标注 |
+| 违纪导入 | POST | `/admin/violation/import` | UI 预留/逻辑待实现 |
+| 黑名单查询 | GET | `/admin/blacklist/list` | 支持姓名、证件号和加入原因组合筛选 |
+| 删除黑名单 | POST | `/admin/blacklist/delete` | 需确认 |
+| 解锁记录查询 | GET | `/admin/clear-archive/list` | — |
+| 查看变更记录 | GET | `/admin/clear-archive/records` | 按人员档案主键返回操作时间、操作人、中文操作类型、中文资料范围和操作原因 |
+| 新增解锁记录 | POST | `/admin/clear-archive/add` | 解锁范围+操作原因必填→10001 |
+| 解除/恢复锁定 | POST | `/admin/clear-archive/unlock` | 须填原因写变更记录；解除后老考生可更换照片/签名（DF-11）；不删历史业务数据 |
+
+### 3.18 主管端-系统管理（FR-SI/DICT/PM/CRC/LOG-01）
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 指标库列表 | GET | `/admin/indicator-lib/list` | — |
+| 保存指标库 | POST | `/admin/indicator-lib/save` | 下拉须配字典类型→80001；启用回显须选绑定字段 |
+| 删除指标库项 | POST | `/admin/indicator-lib/delete` | — |
+| 字典类型列表 | GET | `/admin/dict/type/list` | 复用 common/dict（底层 `/dict/type/findDictsPage`，见 §3.20） |
+| 保存字典类型 | POST | `/admin/dict/type/save` | 字典码同库唯一，重复→80001「此字典码已存在!」；**非强制大写正则** |
+| 删除字典类型 | POST | `/admin/dict/type/delete` | 连带删除字典值（同事务）并刷新两级缓存 |
+| 字典值列表 | GET | `/admin/dict/item/list` | 复用 common/dict（底层 `/dict/value/findDetail`，见 §3.20） |
+| 保存字典值 | POST | `/admin/dict/item/save` | 同类型下键/值分别唯一，重复→80001「字典键/值已存在!」 |
+| 删除字典值 | POST | `/admin/dict/item/delete` | — |
+
+> 系统管理的字典配置即复用 `common/dict` 模块能力（见 §3.20「公共-数据字典数据源」），表 `T_DICT_TYPE`/`T_DICT_VALUE` 固定于 `exam/dict-ddl.sql`，不重新开发。
+| 商户绑定列表 | GET | `/admin/payment-merchant/list` | — |
+| 绑定项目类型↔商户 | POST | `/admin/payment-merchant/bind` | 同一项目类型不可重复绑定→80002；须均选 |
+| 删除商户绑定 | POST | `/admin/payment-merchant/delete` | — |
+| 证书规则列表 | GET | `/admin/cert-rule/list` | — |
+| 保存证书规则 | POST | `/admin/cert-rule/save` | 科目数1~10、行数一致不重复→80003；同类型+专业不可重复→80003；可选适用级别说明（≤200）和备注（≤300） |
+| 删除证书规则 | POST | `/admin/cert-rule/delete` | — |
+| 操作日志查询 | GET | `/admin/operation-log/list` | 待对接后端；落库走 @OperationLog AOP，推 Graylog |
+| 操作日志详情 | GET | `/admin/operation-log/detail` | — |
+| 操作日志导出 | GET | `/admin/operation-log/export` | Excel |
+
+### 3.19 主管端-通知公告管理（FR-NOTICE-A-01）
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 公告列表 | GET | `/admin/notice/list` | — |
+| 公告详情 | GET | `/admin/notice/detail` | — |
+| 新增/编辑 | POST | `/admin/notice/save` | 标题/类型/内容必填；附件≤5→30005；定时须未来→10002 |
+| 发布 | POST | `/admin/notice/publish` | OP-NOTICE-01 |
+| 批量删除 | POST | `/admin/notice/batch-delete` | 已到达发布时间不可删→80004 |
+
+**通知公告状态机**：`草稿/定时发布 →(发布/到时) 已发布`；已到达发布时间不可删除。
+
+### 3.20 公共-数据字典数据源（FR-DICT-01，复用 `common/dict` 已实现模块）
+
+> 数据字典（性别/民族/证件类型/项目类型/考试层级/公告类型/科目性质/地区三级等）的查询、文本翻译、两级缓存（本地 + Redis）、Pub/Sub 多节点同步、`@Dict` 注解自动翻译，**完全复用** `com.sunnada.registrant.exam.main.common.dict.controller.DictController` 的既有实现，**禁止重新开发**。
+> 表 `T_DICT_TYPE` / `T_DICT_VALUE` 定义于 `exam/dict-ddl.sql`，结构与基础字典数据**固定不变**。
+> 下列接口为存量保留，**含 PUT/DELETE**，属已上线功能保持原样——**不适用全局「仅 GET/POST」约束**（该约束仅面向本平台新增接口）。
+
+| 接口 | 方法 | 路径 | 描述 / 关键校验 |
+|------|:--:|------|------|
+| 字典类型分页 | GET | `/dict/type/findDictsPage` | 按 code/name 分页查询字典类型 |
+| 字典类型详情 | GET | `/dict/type/selectOne` | 按 id 查单个字典类型 |
+| 新增字典类型 | POST | `/dict/type` | 字典码 CODE 同库唯一，重复→「此字典码已存在!」 |
+| 修改字典类型 | PUT | `/dict/type` | 存量 PUT，保持原样 |
+| 删除字典类型 | DELETE | `/dict/type?ids=` | 存量 DELETE；连带删除字典值（同事务）并刷新两级缓存 |
+| **字典项数据源** | GET | `/dict/value/findDetail?typeId=` | ★下拉数据源；按类型返回字典项（命中本地/Redis 缓存） |
+| **树形/子节点数据源** | GET | `/dict/value/detailQuery` | ★三级联动数据源；按 typeId/parentKey/key 查子节点 |
+| 新增字典值 | POST | `/dict/value` | 同类型下 KEY、VALUE 分别唯一，重复→「字典键已存在!」/「字典值已存在!」 |
+| 修改字典值 | PUT | `/dict/value` | 存量 PUT，保持原样 |
+| 删除字典值 | DELETE | `/dict/value?ids=&code=` | 存量 DELETE；按 code 刷新缓存 |
+| 刷新并获取缓存 | GET | `/dict/value/reflashDistGet?code=` | 刷新分布式缓存并返回，多节点经 Pub/Sub 同步 |
+| 刷新缓存 | GET | `/dict/value/refresh?code=` | 刷新指定/全量字典缓存 |
+| 读 Redis 缓存 | GET | `/dict/value/getRedis?code=` | 诊断：读 Redis 字典缓存 |
+| 读本地缓存 | GET | `/dict/value/getLocal?code=` | 诊断：读 JVM 本地字典缓存 |
+
+> 主键由 `SYS_GUID()` 生成（区别于业务表应用层 UUID）；唯一性（字典码 / 同类型 KEY / 同类型 VALUE）由 Service 层兜底校验。指标库 `select`/树形指标通过 `findDetail`/`detailQuery` 取数据源；管理端 `registrant-exam-manage` 自有 `T_DICT_LIST`/`T_DICT_ITEM` 与此互不影响。
+
+---
+
+## 4. 错误码定义（SRS 8.3，全局统一）
+
+> 后端以 `ErrorCodeEnum` 承载，抛出 `BusinessException(code, message)`，由 `GlobalExceptionHandle` 统一转 `Result`。
+
+| 错误码 | 名称 | 触发场景 | 前端提示规则 |
+|--------|------|----------|--------------|
+| 0 | 成功 | — | 不提示或成功 toast |
+| 10001 | 参数缺失 | 必填项为空 | 表单项级红字 + 原文（如「请填写申请理由」） |
+| 10002 | 参数格式错误 | 格式/范围非法 | 字段级提示（如「本期合格线须在 0～150 之间」） |
+| 10003 | 枚举值非法 | 非法状态/类型 | toast 错误 |
+| 10401 | 未登录/会话失效 | 无有效会话 | 跳转登录页 |
+| 10403 | 权限不足/越权 | 访问非本人或非授权资源 | toast「无权限」 |
+| 20001 | 认证失败 | OAuth 失败 | 返回登录页提示认证失败 |
+| 20002 | 身份证号未匹配 | `T_USER` 无匹配 | 提示未匹配，拒绝登录 |
+| 30001 | 项目状态不允许操作 | 非定制中发布/编辑、已发布删除、非法流转 | toast（如「仅定制中状态的考试项目允许发布」） |
+| 30002 | 配置已锁定 | 已发布项目改 6 配置 Tab | toast「项目已发布，不允许修改此配置；如需调整请复制项目后在新项目中修改」 |
+| 30003 | 资源唯一性冲突 | 同项目同文件类型/同级别专业名重复 | toast（如「同一个考试项目只允许同一个文件类型保存一次」） |
+| 30004 | 删除受限 | 已报考科目/专业、被引用条件、默认报名表删除 | toast（科目改停用/先删专业等） |
+| 30005 | 附件超限 | 附件>5 | toast「最多只能上传 5 个附件」 |
+| 40001 | 报考资格不符 | 增项/证书校验失败 | toast（对应 FR-PH-03 原文） |
+| 40002 | 报名前置未满足 | 未勾须知/承诺/无签名/未验证专业 | 按钮禁用 + 提示 |
+| 40003 | 文件校验失败 | 格式/大小越界、非 xlsx/xls | toast（如「照片格式必须为JPG！」「不超过5MB」） |
+| 40004 | 缴费失败 | 金额不匹配/支付平台异常 | toast 支付失败/稍后重试 |
+| 40005 | 准考证未生成 | 无准考证数据/不在打印期 | toast「准考证信息暂未生成，请稍后再试」 |
+| 50001 | 信息修改不可申请 | 未开放修改/证书不可申请邮寄 | 入口隐藏/toast |
+| 50002 | 审核结论缺失 | 未选审核结论 | toast「请选择审核结论」 |
+| 50003 | 成绩已出禁止修改 | scorePublished=true | toast「该考生成绩已出，基本信息不可再修改。」 |
+| 60001 | 成绩查询无数据 | 未筛选/未发布 | 空态展示 |
+| 60002 | 复核不可申请 | 不在窗口/不允许复核/已申请/非不合格 | toast（如「当前不在复核申请时间范围内，无法提交申请」） |
+| 60003 | 合格线/复核成绩越界 | 不在 0~150 | toast「本期合格线须在 0～150 之间」 |
+| 60004 | 成绩未全部录入 | 发布前校验 | toast（含未录入条数） |
+| 70001 | 核查结果缺失 | 未选审核结果/核查环节 | toast「请选择核查结果」 |
+| 70002 | 核查流程配置非法 | 地区无环节/分数区间非法 | toast |
+| 70003 | 邮寄日期非法 | 结束≤开始 | toast「结束时间须晚于开始时间」 |
+| 80001 | 字典/指标校验失败 | 必填缺失/下拉缺字典 | toast |
+| 80002 | 重复绑定 | 项目类型重复绑定商户 | toast「同一项目类型不能重复绑定」 |
+| 80003 | 证书规则非法 | 科目数/行数/重复 | toast |
+| 80004 | 公告删除受限 | 已到发布时间 | toast「当前通知公告已到达发布时间，不允许删除」 |
+| 90001 | 第三方接口异常 | 认证/支付/证照/海云天失败 | toast 稍后重试 |
+| 90002 | 系统内部错误 | 未捕获异常 | toast「系统异常，请稍后再试」 |
+
+### 前端提示规则（SRS 8.4）
+
+1. 字段级校验（参数缺失/格式）以表单项红字 + 原文提示；批量/动作级错误以 toast。
+2. 删除/发布/取消/注销等不可逆操作须二次确认弹窗后再调后端。
+3. 第三方异常统一降级提示，不暴露内部细节。
+4. 未登录统一跳转登录页。
+
+---
+
+## 5. 核心写接口字段校验与示例
+
+### 5.1 开始报考资格校验 `POST /personal/home/start-apply`（FR-PH-03）
+
+**请求参数 `StartApplyDTO`**
+
+| 字段 | 类型 | 必填 | 校验规则 | 失败错误码 |
+|------|------|:--:|----------|------|
+| projectId | string | 是 | `@NotBlank`，UUID 36 位 | 10001 |
+| applyMajor | string | 否 | 增项类必填（Service 兜底） | 40001 |
+
+**成功示例**
+
+```json
+// 请求
+POST /personal/home/start-apply
+{ "projectId": "a1b2c3d4-0000-0000-0000-000000000001" }
+
+// 响应
+{ "code": 0, "message": "success", "data": "reg-9f8e7d6c-0000-0000-0000-000000000099" }
+```
+
+返回的 `regId` 对应待填写报名记录，会立即出现在“我的报名记录”中；只有缴费成功后报考状态才显示为“已报名”。
+
+**失败示例（增项资格不符）**
+
+```json
+{ "code": 40001, "message": "您未持有「二级建造师」有效证书，不符合增项报考条件", "data": null }
+```
+
+### 5.2 提交报名 `POST /personal/registration/submit`（FR-REG-07 / OP-REG-01）
+
+**请求参数 `RegSubmitDTO`**
+
+| 字段 | 类型 | 必填 | 校验规则 | 失败错误码 |
+|------|------|:--:|----------|------|
+| regId | string | 是 | `@NotBlank` | 10001 |
+| confirmed | boolean | 是 | `@AssertTrue`（须勾选确认无误） | 10001 |
+| materials | array | 否 | 必传材料 Service 兜底校验 | 40003 |
+
+**成功示例**
+
+```json
+// 请求
+POST /personal/registration/submit
+{ "regId": "reg-0001", "confirmed": true }
+
+// 响应
+{ "code": 0, "message": "success",
+  "data": { "regNo": "BM2026000123", "totalFee": 120.00, "progress": "WAIT_PAY" } }
+```
+
+**失败示例（前置步骤未完成）**
+
+```json
+{ "code": 40002, "message": "报名前置未满足：请先完成考生承诺签名", "data": null }
+```
+
+### 5.3 缴费下单 `POST /personal/registration/pay/create`（FR-REG-08 / OP-REG-02）
+
+**请求参数 `PayCreateDTO`**
+
+| 字段 | 类型 | 必填 | 校验规则 | 失败错误码 |
+|------|------|:--:|----------|------|
+| regId | string | 是 | `@NotBlank` | 10001 |
+| amount | number | 是 | `@NotNull @DecimalMin("0.00")`，后端重算比对 | 10001/40004 |
+
+**失败示例（金额被篡改）**
+
+```json
+{ "code": 40004, "message": "缴费金额不匹配，请刷新后重试", "data": null }
+```
+
+### 5.4 成绩复核申请 `POST /personal/score/review/apply`（FR-SCORE-03）
+
+**请求参数 `ReviewApplyDTO`**
+
+| 字段 | 类型 | 必填 | 校验规则 | 失败错误码 |
+|------|------|:--:|----------|------|
+| scoreId | string | 是 | `@NotBlank` | 10001 |
+| subjectIds | array&lt;string&gt; | 是 | `@NotEmpty`，均须不合格 | 10001/60002 |
+| reason | string | 是 | `@NotBlank @Size(max=2000)` | 10001/10002 |
+
+**失败示例（不在复核窗口）**
+
+```json
+{ "code": 60002, "message": "当前不在复核申请时间范围内，无法提交申请", "data": null }
+```
+
+### 5.5 信息修改审核 `POST /admin/info-modify-accept/audit`（FR-IMA-01 / OP-IMA-01）
+
+**请求参数 `InfoModifyAuditDTO`**
+
+| 字段 | 类型 | 必填 | 校验规则 | 失败错误码 |
+|------|------|:--:|----------|------|
+| applyId | string | 是 | `@NotBlank` | 10001 |
+| fieldResults | array | 是 | `@NotEmpty` | 10001 |
+| fieldResults[].fieldKey | string | 是 | `@NotBlank` | 10001 |
+| fieldResults[].conclusion | string | 是 | 枚举 PASS/REJECT（自动审核=NO_NEED） | 50002 |
+| fieldResults[].opinion | string | 否 | 审核意见 | — |
+
+**成功示例**
+
+```json
+// 请求
+POST /admin/info-modify-accept/audit
+{
+  "applyId": "apply-001",
+  "fieldResults": [
+    { "fieldKey": "mobile", "conclusion": "PASS", "opinion": "材料属实" },
+    { "fieldKey": "address", "conclusion": "REJECT", "opinion": "证明缺失" }
+  ]
+}
+
+// 响应（仅 PASS/NO_NEED 字段回写报名信息）
+{ "code": 0, "message": "success", "data": true }
+```
+
+**失败示例（未选结论）**
+
+```json
+{ "code": 50002, "message": "请选择审核结论", "data": null }
+```
+
+### 5.6 发布考试项目 `POST /admin/exam-project/publish`（FR-EP-03 / OP-EP-01）
+
+**失败示例（非定制中）**
+
+```json
+{ "code": 30001, "message": "仅定制中状态的考试项目允许发布", "data": null }
+```
+
+### 5.7 设置合格线 `POST /admin/score-entry/pass-line/save`（FR-SE-02）
+
+**请求参数 `PassLineDTO`**
+
+| 字段 | 类型 | 必填 | 校验规则 | 失败错误码 |
+|------|------|:--:|----------|------|
+| examTerm | string | 是 | `@NotBlank` | 10001 |
+| lines[].subjectId | string | 是 | `@NotBlank` | 10001 |
+| lines[].subjectName | string | 是 | 与成绩明细科目名称一致；同名科目仅一条一致合格线 | 10002 |
+| lines[].passLine | int | 是 | `@Range(min=0,max=150)` | 60003 |
+
+保存前校验所选考期与考试项目绑定；以原成绩非空为实际参考人数，机考与纸考分别计算。保存后按当前项目的科目名称批量回写 `PASS_LINE` 与 `QUALIFIED`；无成绩明细时仅保存配置并返回提示标识，发现未匹配科目名称时阻断保存并提示核对。
+
+**失败示例（合格线越界）**
+
+```json
+{ "code": 60003, "message": "本期合格线须在 0～150 之间", "data": null }
+```
+
+### 5.8 证书数据编辑 `POST /admin/cert-data/save`（FR-CD-01）
+
+**请求参数 `CertDataSaveDTO`**
+
+| 字段 | 类型 | 必填 | 校验规则 | 失败错误码 |
+|------|------|:--:|----------|------|
+| qualName / major / name / idCard / certNo | string | 是 | `@NotBlank` | 10001 |
+| mailBeginTime | date-time | 是 | `@NotNull`（精确到秒） | 10001 |
+| mailEndTime | date-time | 是 | `@NotNull`，> mailBeginTime | 70003 |
+| status | string | 是 | 枚举 可申请/已申请/不可申请 | 10003 |
+
+**失败示例（邮寄日期非法）**
+
+```json
+{ "code": 70003, "message": "结束时间须晚于开始时间", "data": null }
+```
+
+### 5.9 缴费商户绑定 `POST /admin/payment-merchant/bind`（FR-PM-01）
+
+**失败示例（重复绑定）**
+
+```json
+{ "code": 80002, "message": "同一项目类型不能重复绑定", "data": null }
+```
+
+### 5.10 通用未登录/越权示例
+
+```json
+// 未登录
+{ "code": 10401, "message": "未登录或会话已失效", "data": null }
+// 越权访问他人数据
+{ "code": 10403, "message": "无权限", "data": null }
+```
+
+---
+
+## 6. 数据字典（枚举/状态/类型）
+
+> 完整数据字典见 `spec/data-dict.spec.json`；下表为接口出入参涉及的核心状态/类型枚举（`code` 入库，`desc` 前端展示）。
+
+| 枚举 | 取值（code=desc） | 关联字段 | 依据 |
+|------|------------------|----------|------|
+| ExamProjectStatusEnum | CUSTOMIZING=定制中 / PUBLISHED=已发布 / REG_FINISHED=报名结束 / POST_CHECKING=考后核查中 / CHECK_FINISHED=核查完成 / CLOSED=已关闭 | `T_EXAM_PROJECT.STATUS` | FR-EP-04 |
+| RegProgressEnum（考生可见） | WAIT_FILL=待填写 / WAIT_PAY=待缴费 / SUCCESS=报名成功（终态） | `T_REG.PROGRESS` | DF-03 / SM-01 |
+| AdminRegProgressEnum（主管端派生） | SUCCESS=报名成功 / ARRANGED=已编排 | 派生：`T_REG.PROGRESS=SUCCESS` 且 `T_REG.ADMIT_TICKET='1'` | SM-01c（考生端仍显示报名成功，不新增列） |
+| InfoModifyStatusEnum | UNAUDITED=未审核 / PASS=审核通过 / REJECT=审核不通过 / NO_NEED=无需审核 | 信息修改申请状态 | FR-IMA-01 |
+| ScorePublishStatusEnum | UNPUBLISHED=未发布 / PUBLISHED=已发布 / CANCELLED=已取消 | 数据库存储和查询使用编码；主管端成绩列表返回中文状态 | FR-SE-03 / DF-05 |
+| ReviewStatusEnum | PENDING=未处理 / PROCESSED=已处理 | 复核处理状态 | FR-SR-02 |
+| ReviewConclusionEnum | SCORE_CORRECT=成绩无误 / SCORE_WRONG=成绩有误 | 复核核查结论 | FR-SR-02 |
+| CheckStepEnum | WAIT_CONSTRUCTION=待建设局审核 / WAIT_HRSS=待人社局审核 / WAIT_COMMITTEE=待资格审查委员会复审 / WAIT_ONSITE=待现场核查 / PASSED=资格核查通过 / REJECTED=核查不通过 / RETURN_FIX=退回补正 | 核查环节 | FR-PEC-Q-01 |
+| CheckResultEnum | PASS=通过 / REJECT=不通过 / RETURN=退回补正 | 核查审核结果 | OP-PEC-01 |
+| AdmitPublishStatusEnum | UNPUBLISHED=未发布 / PUBLISHED=已发布 | 准考证发布状态 | FR-AT-02 |
+| CertStatusEnum | CAN_APPLY=可申请 / APPLIED=已申请 / CANNOT_APPLY=不可申请 | 证书数据状态 | FR-CD-01 / DF-09 |
+| MailStatusEnum | NOT_APPLIED=未申请 / APPLIED=已申请 | 邮寄申请状态 | FR-CERT-02 |
+| EcertPushStatusEnum | NOT_PUSHED=未推送 / PUSH_SUCCESS=推送成功 / PUSH_FAIL=推送失败 / STOCK_WAIT=存量待推送 | 电子证照推送状态 | FR-EP-PUSH-01 / DF-08 |
+| EcertCertStatusEnum | VALID=有效 / CANCELLED=注销 | 电子证照证书状态 | FR-EP-PUSH-01 |
+| FileTypeEnum | NOTICE=须知 / COMMITMENT=承诺书 | 考试文件类型 | FR-CFG-FILES-01 |
+| LevelTypeEnum | FULL=考全科 / EXEMPT_ONE=免一科 / EXEMPT_TWO=免两科 / ADDITIONAL=增项 | 级别类型 | FR-CFG-LM-01 |
+| ViolationStatusEnum | UNPROCESSED=未处理 / PROCESSED=已处理 | 违纪处理状态 | FR-VIO-01 |
+| ViolationTypeEnum | CHEAT=考试作弊 / FAKE_CERT=持假证考试 / IMPERSONATE=代考 / FAKE_EDU=虚假学历 | 违纪类型 | FR-VIO-01 |
+| ViolationProcessTypeEnum | WARNING=警告 / DISQUALIFY=取消本次考试资格 / SUSPEND_2Y=暂停两年报考资格 / SUSPEND_3Y=暂停三年报考资格 / SUSPEND_5Y=暂停五年报考资格 | 违纪处理类型 | FR-VIO-01 |
+| NoticeStatusEnum | DRAFT=草稿 / PUBLISHED=已发布 / SCHEDULED=定时发布 | 公告状态 | FR-NOTICE-A-01 |
+| UnlockScopeEnum | PHOTO=个人照片 / SIGNATURE=手写签名 / BASE_INFO=基础信息 | 历史资料解锁范围 | FR-CA-01 / DF-11 |
+
+> 字典类型（SEX 性别、NATION 民族、ID_CARD_TYPE 证件类型、PROJECT_TYPE 项目类型、地区三级联动等）由
+> **`common/dict` 模块**（`T_DICT_TYPE`/`T_DICT_VALUE`，见 `exam/dict-ddl.sql`，固定不变）承载，数据源接口见 §3.20，
+> 主管端通过 `/admin/dict/*` 复用维护，下拉类指标/级别专业引用，详见 `spec/5.data-dict.spec.json`。
+
+---
+
+## 7. 实现状态标注（SRS 附录 B）
+
+以下接口对应前端「UI 已预留、交互逻辑未实现」项，后端按 FR 实现完整能力，接口契约已在本文档/`api.yaml` 定义：
+
+| 接口 | FR | 实现状态 |
+|------|----|----------|
+| `/admin/cert-data/import` | FR-CD-01 | 证书数据导入逻辑待实现 |
+| `/admin/mail-application/export` | FR-MA-01 | 邮寄申请查询/导出逻辑待实现 |
+| `/admin/violation/import` | FR-VIO-01 | 违纪导入/批量处理逻辑待实现 |
+| `/admin/clear-archive` 导入 | FR-CA-01 | 历史资料解锁导入逻辑待实现（解锁/恢复已实现） |
+| `/admin/operation-log/*` | FR-LOG-01 | 前端当前 Mock，查询/导出待对接后端（落库走 @OperationLog AOP + Graylog） |
+| `/personal/mock-exam/entry` | FR-MOCK-01 | 跳转逻辑待第三方接口对接，未对接前返回提示态 |
+| 公告附件下载 | FR-NOTICE-P-01 | 前端为提示态，附件下载待对接 |
+
+---
+
+## 附录 A. 接口 ↔ SRS/详细设计 追溯
+
+| 模块 | FR | OP | 联动 | 错误码段 | api.yaml tag |
+|------|----|----|------|---------|-------------|
+| 报名入口 | FR-PH-01~06 | — | 9.1/9.6 | 3/4/5xxxx | 个人端-报名入口 |
+| 报名详情 ★ | FR-REG-01~08 | OP-REG-01/02 | 9.1~9.5 | 4xxxx | 个人端-报名详情流程 |
+| 我的资料 | FR-PROFILE-01~03 | — | 9.11/9.13 | 40003 | 个人端-我的资料 |
+| 成绩复核 ★ | FR-SCORE-01~04 | — | 9.7/9.8 | 6xxxx | 个人端-成绩与复核 |
+| 证书邮寄 | FR-CERT-01~02 | OP-CERT-01 | 9.9 | 5xxxx | 个人端-纸质证书邮寄 |
+| 个人端公告 | FR-NOTICE-P-01 | — | — | 1/6xxxx | 个人端-通知公告 |
+| 机考模拟 | FR-MOCK-01 | — | — | 9xxxx | 个人端-机考模拟 |
+| 考试项目 ★ | FR-EP-01~06 | OP-EP-01/02/03 | — | 3xxxx | 主管端-考试项目管理 |
+| 项目配置 | FR-CFG-* | OP-CFG-01/02/03 | 9.1~9.5 | 3/8xxxx | 主管端-项目配置 |
+| 报名信息 | FR-RI-01~05 | OP-RI-01 | — | 50003 | 主管端-报名信息管理 |
+| 信息修改 ★ | FR-IMS/IMA-01 | OP-IMA-01 | 9.10 | 5xxxx | 主管端-信息修改设置与受理 |
+| 统计 | FR-STAT-REG/PAY-01 | — | — | 9xxxx | 主管端-统计 |
+| 准考证 | FR-AT-01~02 | OP-AT-01 | 9.6 | 40003/40005 | 主管端-准考证管理 |
+| 成绩管理 | FR-SE/SR-* | OP-SE-01~03/SR-01 | 9.7/9.8 | 6xxxx | 主管端-成绩管理 |
+| 考后核查 | FR-PEC-S/Q-01 | OP-PEC-01/02 | — | 7xxxx | 主管端-考后核查 |
+| 证书管理 | FR-CD/MA/EP-PUSH-01 | OP-EPUSH-01/02 | 9.9/9.13 | 70003/9xxxx | 主管端-证书管理 |
+| 黑名单 | FR-VIO/BL/CA-01 | OP-CA-01 | 9.11 | 1/3xxxx | 主管端-黑名单与历史资料解锁 |
+| 系统管理 | FR-SI/DICT/PM/CRC/LOG-01 | — | 9.12 | 8xxxx | 主管端-系统管理 |
+| 通知公告 | FR-NOTICE-A-01 | OP-NOTICE-01 | — | 80004 | 主管端-通知公告管理 |
+
+---
+
+（本接口文档严格对齐 `spec/srs.md`、`spec/概要设计.md`、`spec/详细设计.md` 与现有前端工程 `gaia-registrant-exam-web`，不含任何新增、修改或虚构的业务功能、流程与逻辑；管理端 `registrant-exam-manage` 与 `mgt-ddl.sql` 保持原样、不重新设计。）
+
+### 通知公告补充约束
+
+- 个人端公告列表、未读数和详情均要求当前登录考生身份；指定项目公告只向该项目报名成功（含后续已编排状态）的考生可见。
+- 主管端新增或编辑时，指定项目必须至少选择一个由 `/admin/exam-project/list` 返回的有效项目；详情返回 `targetIds` 供编辑回显。

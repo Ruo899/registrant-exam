@@ -1,0 +1,314 @@
+{
+  "schema": "spec-kit.flow-spec.v1",
+  "source": {
+    "project": "gaia-registrant-exam-web",
+    "basis": "Existing frontend visible flow, router navigation, page button behavior, AnnotationFloat.vue swimlane flow diagrams & state-transition diagrams, and spec/1.需求补充.md linkage rules",
+    "scopeRule": "No invented flow steps."
+  },
+  "entryFlows": [
+    {
+      "id": "public-to-login",
+      "name": "公共入口到登录",
+      "steps": [
+        { "from": "引导页", "action": "点击考试报名综合服务平台的进入系统", "to": "登录页 /login" },
+        { "from": "引导页", "action": "点击注册管理系统的进入系统", "to": "新窗口打开外部注册系统地址" },
+        { "from": "登录页", "action": "点击个人用户登录-立即登录", "to": "提示跳转福建省数字身份认证平台并进入个人端报名入口 /personal/home" },
+        { "from": "登录页", "action": "点击主管用户登录-立即登录", "to": "主管端考试项目管理 /admin/exam-project" },
+        { "from": "认证回调 /auth-callback", "action": "身份验证成功", "to": "个人端报名入口 /personal/home" }
+      ]
+    }
+  ],
+  "businessFlows": [
+    {
+      "id": "overall",
+      "name": "总体业务流程（页面可见环节）",
+      "steps": [
+        "福建省数字身份认证平台认证登录",
+        "主管端创建并配置考试项目",
+        "主管端发布考试项目",
+        "个人端查看可报名项目",
+        "个人端填写报名信息并完成专业验证",
+        "个人端上传证明材料",
+        "个人端信息确认",
+        "个人端非税缴费成功，报名成功",
+        "信息修改开放期内个人端提交修改申请",
+        "主管端受理并审核信息修改，同步报名信息",
+        "主管端导入准考证信息",
+        "主管端设置打印时间并发布准考证",
+        "个人端在打印期下载或打印准考证",
+        "个人端参加线下考试",
+        "主管端导入成绩并设置合格线",
+        "主管端发布成绩",
+        "个人端查询成绩并可提交复核申请",
+        "主管端设置可复核科目，登记并发布复核结果",
+        "主管端配置并办理考后资格核查",
+        "核查均结束后隔天生成资格证书",
+        "电子证照平台接收推送并生成或更新电子证照",
+        "主管端导入可邮寄证书数据和可申请邮寄日期",
+        "个人端办理纸质证书邮寄",
+        "主管端查看邮寄申请"
+      ]
+    },
+    {
+      "id": "personal-registration",
+      "name": "个人端报名流程",
+      "steps": [
+        { "step": "查看报名入口", "page": "/personal/home" },
+        { "step": "点击开始报考", "page": "/personal/home", "dialog": "报考确认" },
+        { "step": "查看报考简章并勾选须知后同意继续", "page": "/personal/registration/:id" },
+        { "step": "考生承诺并勾选承诺（需已保存手写签名）后同意继续", "page": "/personal/registration/:id" },
+        { "step": "填写报考信息并进行专业验证", "page": "/personal/registration/:id" },
+        { "step": "按报考条件上传证明材料并可填写项目业绩", "page": "/personal/registration/:id" },
+        { "step": "信息确认并勾选确认无误", "page": "/personal/registration/:id" },
+        { "step": "去缴费（非税缴费）并支付成功", "page": "/personal/registration/:id" },
+        { "step": "报名成功", "page": "/personal/registration/:id" }
+      ]
+    },
+    {
+      "id": "personal-info-modify",
+      "name": "个人端信息修改流程",
+      "steps": [
+        { "step": "对报名成功/已编排且开放修改的考次发起信息修改申请", "page": "/personal/home", "dialog": "信息修改申请" },
+        { "step": "选择修改类型（可多选）、填写新值与申请理由并提交", "page": "/personal/home" },
+        { "step": "主管端受理并审核信息修改申请", "page": "/admin/info-modify-accept" },
+        { "step": "审核通过仅同步通过/无需审核字段回报名信息", "page": "/admin/reg-info" }
+      ]
+    },
+    {
+      "id": "admin-project-config",
+      "name": "主管端考试项目配置流程",
+      "steps": [
+        { "step": "新增或编辑考试项目", "page": "/admin/exam-project" },
+        { "step": "进入项目配置（默认考试文件管理）", "page": "/admin/exam-project/:projectId/files" },
+        { "step": "配置考试文件（须知/承诺书）", "page": "/admin/exam-project/:projectId/files" },
+        { "step": "配置报名指标", "page": "/admin/exam-project/:projectId/indicators" },
+        { "step": "配置报名流程", "page": "/admin/exam-project/:projectId/process" },
+        { "step": "配置考试科目", "page": "/admin/exam-project/:projectId/subjects" },
+        { "step": "配置级别专业", "page": "/admin/exam-project/:projectId/level-major" },
+        { "step": "配置证明材料（报考条件+证明材料）", "page": "/admin/exam-project/:projectId/proof-materials" },
+        { "step": "配置准考证号管理", "page": "/admin/exam-project/:projectId/admit-ticket" },
+        { "step": "发布考试项目", "page": "/admin/exam-project", "precondition": "项目状态为定制中" }
+      ]
+    },
+    {
+      "id": "score-review",
+      "name": "成绩复核流程",
+      "steps": [
+        { "step": "主管端导入成绩并设置合格线", "page": "/admin/score-entry" },
+        { "step": "主管端发布成绩", "page": "/admin/score-entry" },
+        { "step": "个人端查询成绩", "page": "/personal/score" },
+        { "step": "个人端查看成绩详情", "page": "/personal/score/detail/:id" },
+        { "step": "主管端设置可复核科目与复核申请时间范围", "page": "/admin/score-review" },
+        { "step": "个人端提交复核申请", "page": "/personal/score/review/:id" },
+        { "step": "主管端登记复核结果并发布", "page": "/admin/score-review" },
+        { "step": "个人端查看复核结果", "page": "/personal/score/review-detail/:id?mode=result" }
+      ]
+    },
+    {
+      "id": "post-exam-cert",
+      "name": "考后核查与证书流程",
+      "steps": [
+        { "step": "主管端配置核查项目和地区流程", "page": "/admin/post-exam-check/project-settings" },
+        { "step": "主管端办理考后资格核查（建设局→人社局）", "page": "/admin/post-exam-check/qual-check" },
+        { "step": "核查均结束后隔天生成资格证书", "page": "/admin/post-exam-check/qual-check" },
+        { "step": "主管端管理电子证照推送", "page": "/admin/ecert-push" },
+        { "step": "主管端导入证书邮寄数据与可申请邮寄日期", "page": "/admin/cert-data" },
+        { "step": "个人端申请或查看纸质证书邮寄", "page": "/personal/paper-cert-mail" },
+        { "step": "主管端查看邮寄申请", "page": "/admin/mail-application" }
+      ]
+    }
+  ],
+  "adminPersonalLinkageFlows": [
+    {
+      "id": "exam-files-linkage",
+      "name": "考试文件管理联动",
+      "adminEntry": "/admin/exam-project/:projectId/files",
+      "personalRender": "/personal/registration/:id",
+      "rule": "类型为须知的文件渲染报名第一步查看报考简章正文与附件；类型为承诺书的文件渲染考生承诺正文；考生须勾选我已认真阅读以上报考须知方可同意并继续"
+    },
+    {
+      "id": "process-linkage",
+      "name": "报名流程设置联动",
+      "adminEntry": "/admin/exam-project/:projectId/process",
+      "personalRender": "/personal/registration/:id",
+      "rule": "活动顺序决定个人端进度条步骤顺序，停用活动则隐藏该步骤；温馨提示渲染步骤顶部提示；是否允许考生修改报考控制开放期内回退修改；子步骤专项配置同步控制字段/上传/锁定/缴费"
+    },
+    {
+      "id": "indicators-linkage",
+      "name": "报名指标管理联动",
+      "adminEntry": "/admin/exam-project/:projectId/indicators",
+      "personalRender": "/personal/registration/:id 填写报考信息",
+      "rule": "指标配置控制字段渲染：显示顺序控制排列、是否必填控制标红*与非空校验、考生是否可修改控制只读、页面控件类型控制控件、输入提示控制占位文案；分基本信息区与报考信息区"
+    },
+    {
+      "id": "level-major-linkage",
+      "name": "级别专业设置联动",
+      "adminEntry": "/admin/exam-project/:projectId/level-major",
+      "personalRender": "/personal/registration/:id 报考信息",
+      "rule": "考试级别下拉=启用级别；选级别后报考专业仅展示该级别绑定专业；选专业后加载必选/可选科目；必选科目默认勾选不可取消，可选科目考生自选并汇总缴费总金额"
+    },
+    {
+      "id": "proof-material-linkage",
+      "name": "证明材料配置联动",
+      "adminEntry": "/admin/exam-project/:projectId/proof-materials",
+      "personalRender": "/personal/registration/:id 上传证明材料",
+      "rule": "考生选考试级别+报考条件后自动加载关联材料；是否必须标红*强制校验；格式/大小/份数前端校验；系统生成类材料提供报名表打印；考全科无报考条件选择框仅展示通用基础材料"
+    },
+    {
+      "id": "admit-ticket-linkage",
+      "name": "准考证联动",
+      "adminEntry": "/admin/exam-project/:projectId/admit-ticket",
+      "personalRender": "/personal/home 下载准考证",
+      "rule": "仅在设置的打印时间范围内且已发布时个人端才显示准考证下载入口"
+    },
+    {
+      "id": "score-linkage",
+      "name": "成绩联动",
+      "adminEntry": "/admin/score-entry",
+      "personalRender": "/personal/score",
+      "rule": "发布成绩后个人端可查询；撤销发布后考生端不可查看；已取消成绩展示取消信息"
+    },
+    {
+      "id": "cert-mail-linkage",
+      "name": "证书邮寄联动",
+      "adminEntry": "/admin/cert-data",
+      "personalRender": "/personal/paper-cert-mail",
+      "rule": "导入可邮寄证书数据与可申请邮寄日期闭区间后，状态可申请且在申请期内个人端方可申请邮寄"
+    },
+    {
+      "id": "resource-unlock-linkage",
+      "name": "历史资料解锁联动",
+      "adminEntry": "/admin/clear-archive",
+      "personalRender": "/personal/photo, /personal/signature",
+      "rule": "解除照片/签名/基础信息锁定后老考生方可在个人端更换照片或签名"
+    }
+  ],
+  "stateMachines": [
+    {
+      "id": "registration-progress",
+      "name": "报名进度状态（考生可见）",
+      "states": ["待填写", "待缴费", "报名成功"],
+      "transitions": [
+        { "from": "-", "action": "点击开始报考", "to": "待填写", "description": "进入报名流程" },
+        { "from": "待填写", "action": "提交报名信息", "to": "待缴费", "description": "报名记录已提交，等待完成支付" },
+        { "from": "待缴费", "action": "支付成功", "to": "报名成功", "description": "缴费完成，报名生效；报名成功为终态，此后个人端报名进度不再变化" }
+      ],
+      "terminalState": "报名成功",
+      "candidateDisplayRule": "考生可见进度仅待填写/待缴费/报名成功三态；报名成功后准考证编排/发布、考试、成绩导入、成绩复核等均为后台里程碑推进，考生端报名进度始终显示报名成功，仅按规则开放对应操作入口",
+      "postSuccessBackendStages": ["信息修改受理→信息修改申请入口", "准考证编排/导入→无下载入口", "准考证发布→打印期内显示下载准考证", "线下考试→海云天系统管理", "成绩导入发布→成绩查询模块", "成绩复核→成绩复核模块"]
+    },
+    {
+      "id": "registration-status",
+      "name": "报名状态（是否形成有效报名）",
+      "states": ["未报名", "已报名"],
+      "rule": "待填写、待缴费均属未报名；支付成功后的报名成功及后续属已报名"
+    },
+    {
+      "id": "admin-registration-progress",
+      "name": "报名进度状态（主管端考务视角）",
+      "states": ["报名成功", "已编排"],
+      "transitions": [
+        { "from": "报名成功", "action": "准考证导入", "to": "已编排", "description": "准考证导入后的内部状态；考生端仍显示报名成功" }
+      ],
+      "rule": "已编排后主管端不再开放基本信息修改/材料业绩修改/替换专业，仅查看/打印报名表/订单明细"
+    },
+    {
+      "id": "project-lifecycle",
+      "name": "考试项目生命周期",
+      "states": ["定制中", "已发布", "报名结束", "考后核查中", "核查完成", "已关闭"],
+      "transitions": [
+        { "from": "-", "action": "新建项目", "to": "定制中" },
+        { "from": "定制中", "action": "点击发布", "to": "已发布" },
+        { "from": "定制中", "action": "设置状态", "to": "已关闭" },
+        { "from": "已发布", "action": "设置状态", "to": "报名结束/已关闭" },
+        { "from": "报名结束", "action": "设置状态", "to": "考后核查中/已关闭" },
+        { "from": "考后核查中", "action": "设置状态", "to": "核查完成/已关闭" },
+        { "from": "核查完成", "action": "设置状态", "to": "已关闭" }
+      ],
+      "rule": "仅定制中允许发布；发布后6个配置Tab锁定；设置状态目标不可选已发布"
+    },
+    {
+      "id": "info-modify-status",
+      "name": "信息修改审核状态",
+      "states": ["未审核", "无需审核", "审核通过", "审核不通过"],
+      "transitions": [
+        { "from": "-", "action": "提交修改申请", "to": "未审核" },
+        { "from": "未审核", "action": "主管审核通过", "to": "审核通过" },
+        { "from": "未审核", "action": "主管审核不通过", "to": "审核不通过" },
+        { "from": "-", "action": "开启自动审核字段自动通过", "to": "无需审核" }
+      ]
+    },
+    {
+      "id": "score-publish-status",
+      "name": "成绩发布状态",
+      "states": ["未发布", "已发布", "已取消"],
+      "transitions": [
+        { "from": "未发布", "action": "发布成绩", "to": "已发布" },
+        { "from": "已发布", "action": "撤销发布", "to": "未发布" },
+        { "from": "未发布/已发布", "action": "取消成绩（填写原因）", "to": "已取消" }
+      ],
+      "rule": "已取消成绩保留原始记录但不再作为取证有效数据；撤销后考生端不可查看"
+    },
+    {
+      "id": "score-review-status",
+      "name": "成绩复核处理状态",
+      "states": ["未处理", "已处理"],
+      "transitions": [
+        { "from": "-", "action": "考生提交复核申请", "to": "未处理" },
+        { "from": "未处理", "action": "主管登记复核结果（成绩无误/成绩有误）", "to": "已处理" }
+      ]
+    },
+    {
+      "id": "qual-check-status",
+      "name": "考后资格核查状态",
+      "states": ["待建设局审核", "待人社局审核", "现场核查通过", "核查不通过", "资格核查通过"],
+      "transitions": [
+        { "from": "待建设局审核", "action": "建设局审核通过", "to": "待人社局审核" },
+        { "from": "待人社局审核", "action": "人社局审核通过", "to": "资格核查通过" },
+        { "from": "待建设局审核/待人社局审核", "action": "审核不通过", "to": "核查不通过" },
+        { "from": "待建设局审核/待人社局审核", "action": "退回补正", "to": "考生需补充材料" }
+      ],
+      "rule": "整个报考项目核查均结束后隔天生成资格证书"
+    },
+    {
+      "id": "region-check-status",
+      "name": "区域核查状态（按报名地区）",
+      "states": ["待启动", "进行中", "已完成"],
+      "transitions": [
+        { "from": "待启动", "action": "流程配置完整后设为进行中", "to": "进行中", "description": "进行中后该报名地区可生成并流转核查办件" },
+        { "from": "待启动", "action": "流程未配置完整", "to": "待启动", "description": "不生成核查办件，需先完成该地区核查流程环节配置" },
+        { "from": "进行中", "action": "改为待启动并保存", "to": "待启动", "description": "需校验该地区是否已生成办件且存在至少一条审核记录；存在则不允许退回" },
+        { "from": "进行中", "action": "该地区所有核查办件均审批完成", "to": "已完成", "description": "区域流程和办件进入收口只读" }
+      ],
+      "rule": "进行中地区不允许修改核查流程环节和顺序；已完成只读"
+    },
+    {
+      "id": "ecert-push-status",
+      "name": "电子证照推送状态",
+      "states": ["推送成功", "推送失败", "未推送", "存量待推送"],
+      "transitions": [
+        { "from": "推送失败/存量待推送", "action": "重新推送", "to": "推送成功" },
+        { "from": "有效证书", "action": "注销证书", "to": "证书注销且推送状态恢复未推送并纳入定时任务" }
+      ],
+      "rule": "2014年及之前未推送/失败为历史待处理，部分因人员未上传头像导致推送失败"
+    },
+    {
+      "id": "cert-mail-status",
+      "name": "证书邮寄状态",
+      "states": ["可申请", "已申请", "不可申请"],
+      "transitions": [
+        { "from": "可申请", "action": "个人端在申请期内申请邮寄", "to": "已申请" }
+      ],
+      "rule": "不可申请状态在个人端列表被过滤"
+    },
+    {
+      "id": "resource-lock-status",
+      "name": "历史资料锁定状态",
+      "states": ["资料锁定中", "已解除锁定"],
+      "transitions": [
+        { "from": "资料锁定中", "action": "解除锁定", "to": "已解除锁定" },
+        { "from": "已解除锁定", "action": "恢复锁定", "to": "资料锁定中" }
+      ]
+    }
+  ]
+}

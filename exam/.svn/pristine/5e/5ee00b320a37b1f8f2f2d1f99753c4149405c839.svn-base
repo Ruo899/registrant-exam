@@ -1,0 +1,5874 @@
+openapi: 3.0.3
+info:
+  title: 福建省建设执业资格考试报名综合服务平台 - 后端接口规范
+  description: |
+    本文档为「福建省建设执业资格考试报名综合服务平台」全套后端接口契约，依据
+    `spec/srs.md`、`spec/概要设计.md`、`spec/详细设计.md` 生成，100% 对齐现有前端
+    `gaia-registrant-exam-web` 交互场景。
+
+    ## 全局约束
+    1. **RESTful 风格，仅使用 GET / POST**：GET 用于查询/详情/列表/导出下载；POST 用于
+       新增/编辑/删除/审核/发布/状态变更/提交等所有写操作（禁止 PUT/DELETE/PATCH）。
+    2. **端隔离**：个人端接口统一前缀 `/personal`，主管端统一前缀 `/admin`；同业务两套
+       独立接口，不可合并（如通知公告 `/personal/notice` 与 `/admin/notice`）。
+    3. **统一返回**：所有接口返回 `Result<T>`（`code/message/data` 三段式），`code=0` 成功。
+    4. **分页**：列表用 `pageNum`(默认1)/`pageSize`(默认10) 入参，`PageResult<T>` 出参。
+    5. **脱敏**：列表出参中证件号码、手机号码脱敏（如 `1101**********1234`）。
+    6. **存量隔离**：`registrant-exam-manage` 管理端用户/角色/权限/URL/栏目/模拟登录与
+       主管端账号密码登录沿用既有实现，本文档不重新设计，仅作复用说明。
+    7. **错误码分段**：1xxxx 通用/参数/权限、2xxxx 认证、3xxxx 项目与配置、4xxxx 报名与缴费、
+       5xxxx 信息修改、6xxxx 成绩与复核、7xxxx 核查与证书、8xxxx 系统管理、9xxxx 第三方/系统。
+    8. **数据字典复用**：性别/民族/证件类型/项目类型/层级/公告类型/科目性质/地区等数据字典，
+       统一复用 `common/dict` 已实现模块（表 `T_DICT_TYPE`/`T_DICT_VALUE`，见 `exam/dict-ddl.sql`，
+       固定不变）。其对外数据源接口为 `/dict/**`（见标签「公共-数据字典数据源」），含历史
+       当前已统一为 GET/POST；主管端系统管理的字典
+       配置（`/admin/dict/*`）即复用该模块能力。
+    9. **人员主体模型**：`T_USER`（复用管理端，不可改）与福建省数字身份管理服务平台登录用户 1:1，
+       `T_USER.ID` 仅用于登录鉴权，**不作为业务考生id/申请人id**；业务考生统一以 `T_PERSON`
+       （考生业务主表，合并原 `T_PERSON_PROFILE`）为准，`T_PERSON.ID` = 业务考生id/申请人id，
+       通过 `T_PERSON.USER_ID → T_USER.ID`（1:1）建立登录映射。凡涉及考生归属的出入参统一使用
+       `personId`（= `T_PERSON.ID`），登录态额外返回 `userId`（登录账号）；「我的信息」等考生
+       信息数据源均取自 `T_PERSON`。
+  version: 1.2.0
+  contact:
+    name: gaia-registrant-exam 后端团队
+servers:
+  - url: http://192.168.171.72:8180
+    description: 开发环境（Oracle 12c）
+  - url: /
+    description: 经 Nginx 反向代理（/api → 后端）
+
+tags:
+  - name: 公共-认证
+    description: 个人端 OAuth2 单点登录、回调、登录态（FR-AUTH-01~04）；主管端账号密码登录沿用管理端，不在此重设计
+  - name: 个人端-报名入口
+    description: FR-PH-01~06 报名记录/可报名/开始报考/信息修改申请/准考证预览
+  - name: 个人端-报名详情流程
+    description: FR-REG-01~08 简章/承诺/填报/材料/确认/缴费 + 级别专业科目三级联动
+  - name: 个人端-我的资料
+    description: FR-PROFILE-01~03 我的信息/照片/手写签名
+  - name: 个人端-成绩与复核
+    description: FR-SCORE-01~04 成绩查询/详情/复核申请/复核详情
+  - name: 个人端-纸质证书邮寄
+    description: FR-CERT-01~02 邮寄资格查询/邮寄信息提交
+  - name: 个人端-通知公告
+    description: FR-NOTICE-P-01 公告列表/未读数/详情已读
+  - name: 个人端-机考模拟
+    description: FR-MOCK-01 机考模拟入口（按启用配置返回跳转地址）
+  - name: 主管端-考试项目管理
+    description: FR-EP-01~06 列表/新增编辑/发布/设状态/复制/删除
+  - name: 主管端-项目配置
+    description: FR-CFG-FILES/IND/PROC/SUBJ/LM/PM-01 六类配置（实时下发个人端渲染，无缓存）
+  - name: 主管端-报名信息管理
+    description: FR-RI-01~05 报名信息查询/基本信息修改/材料业绩修改/替换专业/订单明细
+  - name: 主管端-信息修改设置与受理
+    description: FR-IMS-01 / FR-IMA-01 修改类型设置 + 逐字段审核
+  - name: 主管端-统计
+    description: FR-STAT-REG-01 / FR-STAT-PAY-01 报名统计/缴费统计
+  - name: 主管端-准考证管理
+    description: FR-AT-01~02 导入/发布与打印时间
+  - name: 主管端-成绩管理
+    description: FR-SE-01~03 / FR-SR-01~02 成绩导入/合格线/发布撤销取消 + 复核管理
+  - name: 主管端-考后核查
+    description: FR-PEC-S-01 / FR-PEC-Q-01 检查项目设置/考后资格核查
+  - name: 主管端-证书管理
+    description: FR-CD-01 / FR-MA-01 / FR-EP-PUSH-01 证书数据/邮寄申请/电子证照推送
+  - name: 主管端-黑名单与历史资料解锁
+    description: FR-VIO-01 / FR-BL-01 / FR-CA-01 违纪/黑名单/历史资料解锁
+  - name: 主管端-系统管理
+    description: FR-SI-01 / FR-DICT-01 / FR-PM-01 / FR-CRC-01 / FR-LOG-01 指标库/字典/缴费/证书规则/操作日志
+  - name: 主管端-通知公告管理
+    description: FR-NOTICE-A-01 增删改/发布/批量删除
+  - name: 公共-数据字典数据源
+    description: >-
+      FR-DICT-01 复用 common/dict 已实现模块（com.sunnada.registrant.exam.main.common.dict.controller.DictController）。
+      字典类型/字典项的查询、文本翻译、两级缓存(本地+Redis)、Pub/Sub 同步、@Dict 注解翻译均复用，
+      表 T_DICT_TYPE/T_DICT_VALUE 固定于 exam/dict-ddl.sql。下列 /dict/** 已统一为 GET/POST；
+      下拉/树形指标、级别专业等通过其查询接口取数据源。
+
+security:
+  - sessionAuth: []
+
+paths:
+  # ============================================================
+  # 公共 - 认证 FR-AUTH
+  # ============================================================
+  /personal/auth/authorize-url:
+    get:
+      tags: [公共-认证]
+      summary: 获取个人端OAuth2授权跳转地址（FR-AUTH-02）
+      description: |
+        权限：公开（白名单）。返回福建省数字身份认证平台 OAuth2.0 授权地址，前端跳转完成单点登录。
+      security: []
+      parameters:
+        - name: redirectUri
+          in: query
+          required: false
+          schema: { type: string }
+          description: 登录成功后回跳地址
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: OAuth2 授权跳转 URL }
+  /personal/auth/callback:
+    get:
+      tags: [公共-认证]
+      summary: 认证回调并建立个人会话（FR-AUTH-04）
+      description: |
+        权限：公开（白名单）。校验回调参数，获取第三方用户信息，提取身份证号与
+        `T_USER.USER_IDCARD` 精准匹配；匹配通过建立会话进入 `/personal/home`，
+        匹配失败返回 20002。
+      security: []
+      parameters:
+        - name: code
+          in: query
+          required: true
+          schema: { type: string }
+          description: OAuth2 授权码
+        - name: state
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/LoginUserVO' }
+  /personal/auth/current:
+    get:
+      tags: [公共-认证]
+      summary: 查询当前登录人信息
+      description: 权限：登录用户。返回当前会话登录人基本信息与端别。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/LoginUserVO' }
+  /security/refreshToken:
+    post:
+      tags: [公共-认证]
+      summary: 使用 Refresh Token 无感续期
+      description: |
+        权限：公开（认证接口白名单）。`refreshToken` 作为 POST 查询参数传入，不使用请求头。
+        Access Token 自然过期且当前令牌对仍有效时，业务接口返回 3004；前端调用本接口取得新的 30 分钟
+        Access Token 和新的 60 分钟 Refresh Token。Refresh Token 过期、撤销或重放时返回 3001。
+      security: []
+      parameters:
+        - name: refreshToken
+          in: query
+          required: true
+          schema: { type: string }
+          description: 60 分钟有效的 Refresh Token（按当前接口约定以请求参数传递）
+      responses:
+        '200':
+          description: 成功或业务错误码
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [token, refreshToken, tokenExpireTime]
+                        properties:
+                          token: { type: string, description: 新的 30 分钟 Access Token }
+                          refreshToken: { type: string, description: 新的 60 分钟 Refresh Token }
+                          tokenExpireTime: { type: string, description: Access Token 过期时间 }
+  /personal/auth/logout:
+    post:
+      tags: [公共-认证]
+      summary: 退出登录
+      description: 权限：登录用户。销毁当前会话。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  # ============================================================
+  # 个人端 - 报名入口 FR-PH-01~06
+  # ============================================================
+  /personal/home/reg-records:
+    get:
+      tags: [个人端-报名入口]
+      summary: 我的报名记录查询（FR-PH-01）
+      description: |
+        权限：个人用户（仅本人）。返回当前年度、考生可见（candidateVisible≠false）的报名记录；
+        `progress` 经转换，已编排对外显示「报名成功」；证件号脱敏。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/RegRecordVO' }
+  /personal/home/registrable:
+    get:
+      tags: [个人端-报名入口]
+      summary: 当前可报名查询（FR-PH-02）
+      description: 权限：个人用户。返回已发布、在报名开放期、对当前考生可报名的考试项目。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/RegistrableProjectVO' }
+  /personal/home/start-apply:
+    post:
+      tags: [个人端-报名入口]
+      summary: 开始报考资格校验（FR-PH-03）
+      description: |
+        权限：个人用户。校验报考资格（增项类校验 allowCertified/supportAdditional/持证情况），
+        通过则创建/进入报名记录（WAIT_FILL）；该记录立即计入“我的报名记录”，且不再作为当前可报名项目返回。
+        不符资格→40001；项目已结束→30001。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StartApplyDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 报名记录 id }
+  /personal/home/info-modify/apply:
+    post:
+      tags: [个人端-报名入口]
+      summary: 信息修改申请提交（FR-PH-04）
+      description: |
+        权限：个人用户（仅本人，@CheckLevelOwner）。@RepeatSubmit 防重。
+        记录须为 SUCCESS/ARRANGED 且 hasModifyConfig=true 且在开放期；
+        自动审核类型提交即「无需审核」。未开放→50001。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InfoModifyApplyDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 申请 id }
+  /personal/home/info-modify/history:
+    get:
+      tags: [个人端-报名入口]
+      summary: 信息修改历史/详情查询（FR-PH-05）
+      description: 权限：个人用户（仅本人）。返回该考次申请记录及明细（原值/新值/审核结论）。
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/InfoModifyApplyVO' }
+  /personal/home/admit-ticket/preview:
+    get:
+      tags: [个人端-报名入口]
+      summary: 准考证预览/下载（FR-PH-06）
+      description: |
+        权限：个人用户（仅本人，@CheckLevelOwner）。须 admitTicket=true（已发布且在打印时间内）。
+        数据未生成→40005。
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AdmitTicketVO' }
+
+  /personal/home/admit-ticket/download:
+    get:
+      tags: [个人端-报名入口]
+      summary: 下载准考证 PDF
+      description: 仅本人可下载；服务端校验已发布且处于打印时间窗口内，并使用与主管端预览相同的模板生成 PDF。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 准考证 PDF 文件流
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+
+  # ============================================================
+  # 个人端 - 报名详情流程 FR-REG-01~08
+  # ============================================================
+  /personal/registration/notice-file:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 报考简章（须知）展示（FR-REG-01）
+      description: 权限：个人用户。读主管端「考试文件-须知」正文+附件（联动9.1，实时无缓存）。
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ExamFileVO' }
+  /personal/registration/commitment:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 考生承诺展示（FR-REG-02）
+      description: 权限：个人用户。读「承诺书」正文 + 本人 signatureUrl；无签名时前端引导至「我的手写签名」。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CommitmentVO' }
+  /personal/registration/processes:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 报名流程步骤与办理时间（FR-REG-01/02）
+      description: 权限：个人用户。实时读取主管端「报名流程设置」的步骤名称、排序及办理时间，用于报名步骤条展示。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/RegProcessVO' }
+  /personal/registration/info:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 填写报考信息-渲染配置与草稿回显（FR-REG-03）
+      description: |
+        权限：个人用户（仅本人）。按主管端报名指标配置动态返回字段渲染信息（基本信息区/报考信息区），
+        身份字段只读（DF-01），个人照片回显「我的照片」。
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RegInfoFormVO' }
+  /personal/registration/readonly-detail:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 报名成功只读详情（FR-REG-08）
+      description: 仅本人可读取报名主表、指标、科目、材料、业绩及冻结附件快照；不会进入填写态草稿接口。
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RegReadonlyDetailVO' }
+  /personal/registration/info/save:
+    post:
+      tags: [个人端-报名详情流程]
+      summary: 保存报考信息草稿（FR-REG-03）
+      description: 权限：个人用户（仅本人）。保存可写字段；只读身份字段即使传入也被忽略。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegInfoSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /personal/registration/major-verify:
+    post:
+      tags: [个人端-报名详情流程]
+      summary: 专业验证（FR-REG-04）
+      description: 权限：个人用户。校验报考专业与最高学历资格；通过返回 majorVerified=true，未通过禁止保存（40002）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MajorVerifyDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/MajorVerifyVO' }
+  /personal/registration/linkage/levels:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 三级联动-查询启用级别（FR-REG-05）
+      description: 权限：个人用户。级别下拉=主管端启用级别（实时读配置，无缓存）。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/LevelVO' }
+  /personal/registration/linkage/majors:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 三级联动-按级别查询绑定专业（FR-REG-05）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: level
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/MajorVO' }
+  /personal/registration/linkage/subjects:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 三级联动-按专业查询必选/可选科目（FR-REG-05）
+      description: 必选科目默认勾选不可取消（selected=true, fixed=true）。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: majorId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/SubjectVO' }
+  /personal/registration/linkage/fee/calc:
+    post:
+      tags: [个人端-报名详情流程]
+      summary: 三级联动-按勾选科目汇总缴费金额（FR-REG-05）
+      description: 后端按勾选科目（含必选）重算总额，作为缴费防篡改基准。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubjectFeeCalcDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: number, format: double, description: 缴费总金额 }
+  /personal/registration/proof-conditions:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 上传材料-按级别查询报考条件（FR-REG-06）
+      description: 权限：个人用户。非考全科按级别筛选报考条件；考全科无报考条件下拉（返回空）。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: examLevel
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ProofConditionVO' }
+  /personal/registration/materials:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 上传材料-按报考条件加载材料项（FR-REG-06）
+      description: 按报考条件加载关联且启用的材料项（含是否必传/格式/大小/份数限制）；考全科不展示条件下拉，仅加载普通报名基础材料。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: conditionId
+          in: query
+          required: false
+          schema: { type: string, description: 考全科可空 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ProofMaterialVO' }
+  /personal/registration/materials/save:
+    post:
+      tags: [个人端-报名详情流程]
+      summary: 保存材料上传记录与项目业绩（FR-REG-06）
+      description: 逐项校验必传/格式/大小/份数；可填项目业绩（工程时长由起止时间自动计算）。越界→40003。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegMaterialSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /personal/registration/reg-form/print:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 报名表打印（系统生成类材料，FR-REG-06）
+      description: 权限：个人用户（仅本人）。返回系统生成的报名申请表 PDF（GridFS）。
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: PDF 文件流
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+  /personal/registration/confirm-info:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 信息确认-回显基本与报考信息（FR-REG-07）
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RegConfirmVO' }
+  /personal/registration/submit:
+    post:
+      tags: [个人端-报名详情流程]
+      summary: 提交报名（FR-REG-07 / OP-REG-01）
+      description: |
+        权限：个人用户（仅本人）。@RepeatSubmit 防重 + 事务。须勾选确认无误且前置步骤完整，
+        进度 WAIT_FILL→WAIT_PAY。前置未满足→40002；状态不符→30001。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegSubmitDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RegSubmitResultVO' }
+  /personal/registration/pay/create:
+    post:
+      tags: [个人端-报名详情流程]
+      summary: 缴费下单（FR-REG-08 / OP-REG-02）
+      description: |
+        权限：个人用户（仅本人）。@RepeatSubmit 防重 + 订单维度幂等。进度须 WAIT_PAY；
+        后端重算金额防篡改（不匹配→40004）；调非税支付平台下单（失败→90001）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PayCreateDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PayOrderVO' }
+  /personal/registration/pay/result:
+    get:
+      tags: [个人端-报名详情流程]
+      summary: 查询缴费结果（FR-REG-08）
+      description: 权限：个人用户（仅本人）。查询本地订单支付状态；支付成功后进度为报名成功。
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PayOrderVO' }
+
+  # ============================================================
+  # 个人端 - 我的资料 FR-PROFILE-01~03
+  # ============================================================
+  /personal/profile/info:
+    get:
+      tags: [个人端-我的资料]
+      summary: 我的信息查询（FR-PROFILE-01）
+      description: >-
+        权限：个人用户。数据源为考生业务主表 `T_PERSON`（按登录会话 `T_PERSON.USER_ID = 当前 T_USER.ID` 定位，
+        返回 `personId = T_PERSON.ID` 作为业务考生id）；photoUrl、signatureUrl 为可直接回显的 Base64 data URL；身份字段只读；民族为空须补填。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ProfileVO' }
+  /personal/profile/info/save:
+    post:
+      tags: [个人端-我的资料]
+      summary: 保存可编辑信息（FR-PROFILE-01）
+      description: 权限：个人用户。仅保存性别/民族/邮箱/地区/通讯地址；身份字段忽略写入（DF-01）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProfileSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /personal/profile/photo/upload:
+    post:
+      tags: [个人端-我的资料]
+      summary: 上传证件照（JPG，≤5MB，FR-PROFILE-02）
+      description: 权限：个人用户。格式 JPG、大小≤5MB；老考生历史照片锁定需解锁。越界→40003。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 照片访问 url }
+  /personal/profile/signature/upload:
+    post:
+      tags: [个人端-我的资料]
+      summary: 上传手写签名（JPG/PNG，≤5MB，FR-PROFILE-03）
+      description: 权限：个人用户。格式 JPG/PNG、大小≤5MB；提交后默认锁定；老考生需解锁。越界→40003。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 签名访问 url }
+
+  # ============================================================
+  # 个人端 - 成绩与复核 FR-SCORE-01~04
+  # ============================================================
+  /personal/score/list:
+    get:
+      tags: [个人端-成绩与复核]
+      summary: 成绩查询（FR-SCORE-01）
+      description: 权限：个人用户（仅本人）。查已发布成绩；已取消淡化展示。
+      parameters:
+        - name: examTerm
+          in: query
+          required: false
+          schema: { type: string, description: 考期 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ScoreVO' }
+  /personal/score/detail:
+    get:
+      tags: [个人端-成绩与复核]
+      summary: 成绩详情（FR-SCORE-02）
+      description: 权限：个人用户（仅本人，@CheckLevelOwner）。已取消返回取消信息并隐藏复核操作。
+      parameters:
+        - name: scoreId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ScoreDetailVO' }
+  /personal/score/review/apply:
+    post:
+      tags: [个人端-成绩与复核]
+      summary: 申请复核（FR-SCORE-03）
+      description: |
+        权限：个人用户（仅本人）。@RepeatSubmit 防重。条件：科目不合格 + 在复核申请窗口 +
+        后台允许复核 + 未申请过；理由≤2000字。不满足→60002。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviewApplyDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 复核申请 id }
+  /personal/score/review/detail:
+    get:
+      tags: [个人端-成绩与复核]
+      summary: 复核详情（FR-SCORE-04）
+      description: 权限：个人用户（仅本人）。按 mode 返回复核申请详情或复核结果详情。
+      parameters:
+        - name: scoreId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: mode
+          in: query
+          required: true
+          schema: { type: string, enum: [apply, result] }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ReviewDetailVO' }
+
+  # ============================================================
+  # 个人端 - 纸质证书邮寄 FR-CERT-01~02
+  # ============================================================
+  /personal/paper-cert-mail/list:
+    get:
+      tags: [个人端-纸质证书邮寄]
+      summary: 证书邮寄资格查询（FR-CERT-01）
+      description: 权限：个人用户（仅本人）。返回资格名称/专业/发放状态/可申请邮寄日期区间；过滤「不可申请」。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/CertMailQualVO' }
+  /personal/paper-cert-mail/apply:
+    post:
+      tags: [个人端-纸质证书邮寄]
+      summary: 邮寄信息提交（FR-CERT-02 / OP-CERT-01）
+      description: |
+        权限：个人用户（仅本人）。@RepeatSubmit 防重。状态须「可申请」且在闭区间[begin,end]内，
+        收件人/电话/地址必填；状态非可申请或不在区间→50001。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MailApplyDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  # ============================================================
+  # 个人端 - 通知公告 FR-NOTICE-P-01
+  # ============================================================
+  /personal/notice/list:
+    get:
+      tags: [个人端-通知公告]
+      summary: 公告列表（类型筛选/标题搜索，FR-NOTICE-P-01）
+      description: 权限：个人用户。仅返回已发布、对当前考生可见的公告。
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: type
+          in: query
+          required: false
+          schema: { type: string, description: 公告类型（字典） }
+        - name: title
+          in: query
+          required: false
+          schema: { type: string, description: 标题关键字 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/NoticeVO' }
+  /personal/notice/unread-count:
+    get:
+      tags: [个人端-通知公告]
+      summary: 未读数查询（FR-NOTICE-P-01）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: integer, description: 未读公告数 }
+  /personal/notice/detail:
+    get:
+      tags: [个人端-通知公告]
+      summary: 公告详情（打开记为已读，FR-NOTICE-P-01）
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/NoticeDetailVO' }
+
+  # ============================================================
+  # 个人端 - 机考模拟 FR-MOCK-01
+  # ============================================================
+  /personal/mock-exam/entry:
+    get:
+      tags: [个人端-机考模拟]
+      summary: 机考模拟入口（按地市+类型，FR-MOCK-01）
+      description: 权限：个人用户。按启用的地市和考试类型配置返回跳转地址；未配置时 available=false。
+      parameters:
+        - name: cityCode
+          in: query
+          required: true
+          schema: { type: string, description: FJ_CITY 福建考试地市字典（不含平潭） }
+        - name: examType
+          in: query
+          required: true
+          schema: { type: string, enum: [ERJZ, ERZJ], description: ERJZ（二级建造师）/ERZJ（二级造价工程师） }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/MockEntryVO' }
+
+  # ============================================================
+  # 主管端 - 考试项目管理 FR-EP-01~06
+  # ============================================================
+  /admin/exam-project/list:
+    get:
+      tags: [主管端-考试项目管理]
+      summary: 考试项目列表查询（FR-EP-01）
+      description: 权限：主管用户。排序：定制中最前→创建时间降序→发布时间降序。
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: projectName
+          in: query
+          schema: { type: string }
+        - name: projectType
+          in: query
+          schema: { type: string }
+        - name: examLevel
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, description: ExamProjectStatusEnum }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/ExamProjectVO' }
+  /admin/exam-project/detail:
+    get:
+      tags: [主管端-考试项目管理]
+      summary: 考试项目详情（FR-EP-02）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ExamProjectVO' }
+  /admin/exam-project/save:
+    post:
+      tags: [主管端-考试项目管理]
+      summary: 新增/编辑考试项目（FR-EP-02）
+      description: 权限：主管用户。编辑仅「定制中」可改基本信息；收费商户按项目类型自动关联禁编辑。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExamProjectSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 项目 id }
+  /admin/exam-project/publish:
+    post:
+      tags: [主管端-考试项目管理]
+      summary: 发布考试项目（FR-EP-03 / OP-EP-01）
+      description: 权限：主管用户。仅定制中可发布（30001）；发布后 6 配置 Tab 锁定（30002）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectIdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/exam-project/set-status:
+    post:
+      tags: [主管端-考试项目管理]
+      summary: 设置项目状态（FR-EP-04 / OP-EP-02）
+      description: 权限：主管用户。目标态不可选「已发布」，变更原因必填(≤100字)；非法流转→30001/10003。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectStatusDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/exam-project/copy:
+    post:
+      tags: [主管端-考试项目管理]
+      summary: 复制项目（FR-EP-05）
+      description: 权限：主管用户。复制配置，名称追加「（副本）」，新项目状态=定制中。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectIdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 新项目 id }
+  /admin/exam-project/delete:
+    post:
+      tags: [主管端-考试项目管理]
+      summary: 删除项目（FR-EP-06）
+      description: 权限：主管用户。非「已发布」才可删；已发布拒绝删除→30001。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectIdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  # ============================================================
+  # 主管端 - 项目配置（六类）FR-CFG-*
+  # ============================================================
+  /admin/exam-file/list:
+    get:
+      tags: [主管端-项目配置]
+      summary: 考试文件列表（FR-CFG-FILES-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ExamFileVO' }
+  /admin/exam-file/detail:
+    get:
+      tags: [主管端-项目配置]
+      summary: 考试文件详情（FR-CFG-FILES-01）
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ExamFileVO' }
+  /admin/exam-file/save:
+    post:
+      tags: [主管端-项目配置]
+      summary: 保存考试文件（须知/承诺书，FR-CFG-FILES-01）
+      description: |
+        权限：主管用户。写操作要求项目「定制中」，否则 30002。同项目同文件类型唯一(30003)；
+        附件≤5(30005)、单个≤10MB。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExamFileSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 文件 id }
+  /admin/exam-file/delete:
+    post:
+      tags: [主管端-项目配置]
+      summary: 删除考试文件（FR-CFG-FILES-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-indicator/list:
+    get:
+      tags: [主管端-项目配置]
+      summary: 报名指标列表（FR-CFG-IND-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/IndicatorItemVO' }
+  /admin/reg-indicator/save:
+    post:
+      tags: [主管端-项目配置]
+      summary: 保存报名指标（FR-CFG-IND-01）
+      description: 权限：主管用户。定制中校验(30002)；至少选 1 个指标(80001)；基础指标不可修改。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegIndicatorSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-indicator/update:
+    post:
+      tags: [主管端-项目配置]
+      summary: 修改单条报名指标（FR-CFG-IND-01）
+      description: 仅更新请求体 item.id 指定且归属当前 projectId 的指标配置；不删除、不重建项目其他指标。非定制中项目→30002。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegIndicatorUpdateDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-indicator/quote-last:
+    post:
+      tags: [主管端-项目配置]
+      summary: 报名指标引用上期（覆盖当前，FR-CFG-IND-01 / OP-CFG-01）
+      description: 二次确认后覆盖当前配置；仅传当前项目 ID，来源项目由服务端按项目类型和创建时间自动定位。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectIdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-indicator/preview:
+    get:
+      tags: [主管端-项目配置]
+      summary: 报名表预览（FR-CFG-IND-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultObject' }
+  /admin/reg-process/list:
+    get:
+      tags: [主管端-项目配置]
+      summary: 报名流程设置列表（7 固定活动，FR-CFG-PROC-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/RegProcessVO' }
+  /admin/reg-process/save:
+    post:
+      tags: [主管端-项目配置]
+      summary: 保存报名流程设置（FR-CFG-PROC-01）
+      description: 权限：主管用户。定制中校验(30002)；7 活动固定不可增删；时间起<止。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegProcessSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+                schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-process/update:
+    post:
+      tags: [主管端-项目配置]
+      summary: 更新单个报名流程设置（FR-CFG-PROC-01）
+      description: 权限：主管用户。仅更新指定项目中的单个活动；活动编码不可修改；时间起<止。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegProcessUpdateDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-process/quote-last:
+    post:
+      tags: [主管端-项目配置]
+      summary: 报名流程引用上期（FR-CFG-PROC-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectIdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-process/batch-time:
+    post:
+      tags: [主管端-项目配置]
+      summary: 报名流程批量设置时间（FR-CFG-PROC-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResultObject' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/exam-subject/list:
+    get:
+      tags: [主管端-项目配置]
+      summary: 考试科目列表（FR-CFG-SUBJ-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/SubjectConfigVO' }
+  /admin/exam-subject/standard-options:
+    get:
+      tags: [主管端-项目配置]
+      summary: 考试科目标准名称选项（FR-CFG-SUBJ-01）
+      description: 根据当前项目类型映射资格证书类型，返回系统管理-证书规则配置中的去重取证科目；增项项目去除 `_ADDITIONAL` 后映射主项目证书类型。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/SubjectStandardOptionVO' }
+  /admin/exam-subject/save:
+    post:
+      tags: [主管端-项目配置]
+      summary: 保存考试科目（FR-CFG-SUBJ-01）
+      description: 权限：主管用户。定制中校验(30002)；标准科目名称必填、展示科目名称和考试起止时间非必填；subjectNature 传 SUBJECT_NATURE 字典键（PUBLIC/MAJOR）；标准科目必须来自项目类型映射资格证书的证书规则；科目代码按项目类型字典 MAPPING_KEY 自动生成、同项目唯一且忽略客户端传值；仅在两个考试时间均有值时校验开始<结束(10002)；收费商户按项目类型自动回填禁编辑。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubjectSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 科目 id }
+  /admin/exam-subject/delete:
+    post:
+      tags: [主管端-项目配置]
+      summary: 删除考试科目（FR-CFG-SUBJ-01 / OP-CFG-02）
+      description: 已有考生报考的科目不可删除（可停用）→30004。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/exam-subject/batch-status:
+    post:
+      tags: [主管端-项目配置]
+      summary: 批量启停用科目（FR-CFG-SUBJ-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BatchStatusDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/exam-subject/quote-last:
+    post:
+      tags: [主管端-项目配置]
+      summary: 考试科目引用上期（FR-CFG-SUBJ-01）
+      description: 仅提交当前项目 ID；服务端按相同项目类型及创建时间自动定位最近上期项目，并用当前项目的收费商户覆盖引用数据。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectIdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/level-major/levels:
+    get:
+      tags: [主管端-项目配置]
+      summary: 级别列表（FR-CFG-LM-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ExamLevelVO' }
+  /admin/level-major/level/save:
+    post:
+      tags: [主管端-项目配置]
+      summary: 保存级别（FR-CFG-LM-01）
+      description: 级别类型 考全科/免一科/免两科/增项；成绩滚动年限仅考全科且项目开启滚动时。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExamLevelSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 级别 id }
+  /admin/level-major/level/delete:
+    post:
+      tags: [主管端-项目配置]
+      summary: 删除级别（FR-CFG-LM-01 / OP-CFG-03）
+      description: 须先删该级别下所有专业→30004。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/level-major/level/quote-last:
+    post:
+      tags: [主管端-项目配置]
+      summary: 引用上期级别配置（FR-CFG-LM-01）
+      description: 按当前项目类型和创建时间定位最近上期项目，覆盖复制其级别配置。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectIdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/level-major/majors:
+    get:
+      tags: [主管端-项目配置]
+      summary: 专业列表（按级别，FR-CFG-LM-01）
+      parameters:
+        - name: levelId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ExamMajorVO' }
+  /admin/level-major/major/save:
+    post:
+      tags: [主管端-项目配置]
+      summary: 保存专业（绑定必选/可选科目，FR-CFG-LM-01）
+      description: 同级别专业名不可重复→30003。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExamMajorSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 专业 id }
+  /admin/level-major/major/delete:
+    post:
+      tags: [主管端-项目配置]
+      summary: 删除专业（FR-CFG-LM-01）
+      description: 已被考生报考的专业不可删→30004。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/level-major/major/quote-last:
+    post:
+      tags: [主管端-项目配置]
+      summary: 引用上期专业配置（FR-CFG-LM-01）
+      description: 按当前级别类型定位上期项目的对应级别，覆盖复制专业及必选、可选科目关系；科目按标准科目名称（无标准名称时按科目代码）映射。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/proof-config/conditions:
+    get:
+      tags: [主管端-项目配置]
+      summary: 报考条件列表（FR-CFG-PM-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ProofConditionVO' }
+  /admin/proof-config/condition/save:
+    post:
+      tags: [主管端-项目配置]
+      summary: 保存报考条件（FR-CFG-PM-01）
+      description: 条件代码自动生成（MS/ZX 前缀）；适用级别必须来自当前项目且排除考全科；免试、增项须维护为考生可识别的具体条件(10003)。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProofConditionSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 报考条件 id }
+  /admin/proof-config/condition/delete:
+    post:
+      tags: [主管端-项目配置]
+      summary: 删除报考条件（FR-CFG-PM-01）
+      description: 被引用的条件不可删→30004。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/proof-config/materials:
+    get:
+      tags: [主管端-项目配置]
+      summary: 证明材料列表（FR-CFG-PM-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ProofMaterialVO' }
+  /admin/proof-config/material/save:
+    post:
+      tags: [主管端-项目配置]
+      summary: 保存证明材料（FR-CFG-PM-01）
+      description: 报名申请表固定系统生成；保存时至少关联一个当前项目的报考条件；上传份数1~20、大小1~50MB(10002)。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProofMaterialSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 材料 id }
+  /admin/proof-config/material/move:
+    post:
+      tags: [主管端-项目配置]
+      summary: 上移或下移证明材料（FR-CFG-PM-01）
+      description: 在当前项目内与相邻材料原子交换顺序；首项上移、末项下移不改变顺序。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProofMaterialMoveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/proof-config/material/delete:
+    post:
+      tags: [主管端-项目配置]
+      summary: 删除证明材料（FR-CFG-PM-01）
+      description: 默认报名表材料不可删→30004。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  # ============================================================
+  # 主管端 - 报名信息管理 FR-RI-01~05
+  # ============================================================
+  /admin/reg-info/list:
+    get:
+      tags: [主管端-报名信息管理]
+      summary: 报名信息查询（FR-RI-01）
+      description: 权限：主管用户（可跨人）。仅返回报名成功/已编排记录，标注新/老考生，证件号脱敏。
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: progress
+          in: query
+          schema: { type: string, enum: [SUCCESS, ARRANGED], description: 报名进度编码 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/RegInfoVO' }
+  /admin/reg-info/detail:
+    get:
+      tags: [主管端-报名信息管理]
+      summary: 报名信息详情（FR-RI-01）
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RegInfoVO' }
+  /admin/reg-info/base-info/update:
+    post:
+      tags: [主管端-报名信息管理]
+      summary: 基本信息修改（FR-RI-02 / OP-RI-01）
+      description: 权限：主管用户。进度=报名成功 且 scorePublished=false；成绩已出→50003。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegBaseInfoUpdateDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-info/material-perf/update:
+    post:
+      tags: [主管端-报名信息管理]
+      summary: 材料业绩修改（FR-RI-03）
+      description: 同 FR-RI-02 前置；至少一项业绩；成绩已出→50003。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResultObject' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-info/replace-major:
+    post:
+      tags: [主管端-报名信息管理]
+      summary: 替换专业（FR-RI-04）
+      description: 选新专业确认；科目按新专业规则重置。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReplaceMajorDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/reg-info/order-detail:
+    get:
+      tags: [主管端-报名信息管理]
+      summary: 订单明细/报考科目查询（FR-RI-05）
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PayOrderVO' }
+  /admin/reg-info/reg-form/print:
+    get:
+      tags: [主管端-报名信息管理]
+      summary: 打印报名表（FR-RI-05）
+      parameters:
+        - name: regId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: PDF 文件流
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+
+  # ============================================================
+  # 主管端 - 信息修改设置与受理 FR-IMS-01 / FR-IMA-01
+  # ============================================================
+  /admin/info-modify-setting/list:
+    get:
+      tags: [主管端-信息修改设置与受理]
+      summary: 信息修改设置列表（FR-IMS-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/InfoModifySettingVO' }
+  /admin/info-modify-setting/save:
+    post:
+      tags: [主管端-信息修改设置与受理]
+      summary: 保存信息修改设置（FR-IMS-01）
+      description: 维护可修改信息类型；开启自动审核后个人申请自动通过（审核人「系统自动审核」）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InfoModifySettingSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/info-modify-setting/quote-last:
+    post:
+      tags: [主管端-信息修改设置与受理]
+      summary: 信息修改设置引用上期（FR-IMS-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuoteLastDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/info-modify-accept/list:
+    get:
+      tags: [主管端-信息修改设置与受理]
+      summary: 信息修改申请查询（FR-IMA-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: regNo
+          in: query
+          schema: { type: string }
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: oldCandidate
+          in: query
+          schema: { type: boolean }
+        - name: modifyType
+          in: query
+          schema: { type: string }
+        - name: auditStatus
+          in: query
+          schema: { type: string, description: InfoModifyStatusEnum }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/InfoModifyApplyVO' }
+  /admin/info-modify-accept/detail:
+    get:
+      tags: [主管端-信息修改设置与受理]
+      summary: 信息修改申请详情（FR-IMA-01）
+      parameters:
+        - name: applyId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/InfoModifyApplyVO' }
+  /admin/info-modify-accept/audit:
+    post:
+      tags: [主管端-信息修改设置与受理]
+      summary: 信息修改审核（逐字段结论，FR-IMA-01 / OP-IMA-01）
+      description: |
+        权限：主管用户。申请须未审核(30001)；逐字段结论必选(50002)；
+        仅 PASS/NO_NEED 字段回写报名信息（DF-04）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InfoModifyAuditDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  # ============================================================
+  # 主管端 - 统计 FR-STAT-REG-01 / FR-STAT-PAY-01
+  # ============================================================
+  /admin/reg-stats/summary:
+    get:
+      tags: [主管端-统计]
+      summary: 报名情况统计（按报考级别+报考专业，FR-STAT-REG-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultObject' }
+  /admin/reg-stats/detail:
+    get:
+      tags: [主管端-统计]
+      summary: 报名统计明细（当前项目按地市、级别、专业、科目，含缴费率，FR-STAT-REG-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: dimension
+          in: query
+          required: false
+          schema: { type: string, description: 统计维度（级别/专业/科目） }
+        - name: levelText
+          in: query
+          required: false
+          schema: { type: string, description: 报考级别中文名称，模糊匹配 }
+        - name: majorText
+          in: query
+          required: false
+          schema: { type: string, description: 报考专业中文名称，模糊匹配 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultObject' }
+  /admin/reg-stats/export:
+    get:
+      tags: [主管端-统计]
+      summary: 报名统计导出（FR-STAT-REG-01）
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+  /admin/payment-stats/list:
+    get:
+      tags: [主管端-统计]
+      summary: 缴费信息列表（FR-STAT-PAY-01）
+      description: 列表排序 未支付→重复缴费→已缴费。
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: orderNo
+          in: query
+          schema: { type: string }
+        - name: regNo
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: merchantId
+          in: query
+          schema: { type: string }
+        - name: orderStatus
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/PayOrderVO' }
+  /admin/payment-stats/summary:
+    get:
+      tags: [主管端-统计]
+      summary: 缴费统计汇总（基于全量，FR-STAT-PAY-01）
+      description: 汇总缴费总金额/已缴费/未支付/重复缴费。
+      parameters:
+        - name: term
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultObject' }
+  /admin/payment-stats/export:
+    get:
+      tags: [主管端-统计]
+      summary: 缴费统计导出（FR-STAT-PAY-01）
+      parameters:
+        - name: term
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+  /admin/payment-stats/export-duplicate:
+    get:
+      tags: [主管端-统计]
+      summary: 导出重复缴费订单（FR-STAT-PAY-01）
+      parameters:
+        - name: term
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+  /admin/payment-stats/refresh-unpaid:
+    get:
+      tags: [主管端-统计]
+      summary: 未支付订单刷新（查支付渠道回写，FR-STAT-PAY-01）
+      description: 向支付渠道查询并回写状态；渠道失败→90001（失败项保留原状）。
+      parameters:
+        - name: term
+          in: query
+          required: true
+          schema: { type: string, description: 考期 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: integer, description: 回写成功的订单数 }
+
+  # ============================================================
+  # 主管端 - 准考证管理 FR-AT-01~02
+  # ============================================================
+  /admin/admit-ticket/list:
+    get:
+      tags: [主管端-准考证管理]
+      summary: 准考证数据列表（FR-AT-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: levelText
+          in: query
+          required: false
+          schema: { type: string, description: 报考级别中文名称，模糊匹配 }
+        - name: majorText
+          in: query
+          required: false
+          schema: { type: string, description: 报考专业中文名称，模糊匹配 }
+        - name: subject
+          in: query
+          description: 科目，模糊匹配
+          schema: { type: string }
+        - name: subjectTime
+          in: query
+          description: 科目时间日期，格式 yyyy-MM-dd
+          schema: { type: string, pattern: '^\\d{4}-\\d{2}-\\d{2}$' }
+        - name: examSite
+          in: query
+          description: 考点，模糊匹配
+          schema: { type: string }
+        - name: examRoom
+          in: query
+          description: 考场，模糊匹配
+          schema: { type: string }
+        - name: name
+          in: query
+          description: 姓名，模糊匹配
+          schema: { type: string }
+        - name: idCard
+          in: query
+          description: 证件号码，精确匹配
+          schema: { type: string }
+        - name: printStatus
+          in: query
+          description: 打印状态；当前仅支持 已打印、未打印
+          schema: { type: string, enum: [已打印, 未打印] }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/AdmitTicketVO' }
+  /admin/admit-ticket/export:
+    get:
+      tags: [主管端-准考证管理]
+      summary: 导出所有考生准考证信息
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AdmitTicketVO' }
+  /admin/admit-ticket/preview:
+    get:
+      tags: [主管端-准考证管理]
+      summary: 在线预览考生准考证 PDF
+      description: 当前项目内按准考证记录预览；未发布时输出带“预览”水印的 PDF。
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: ticketId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 可内嵌展示的准考证 PDF
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+  /admin/admit-ticket/template:
+    get:
+      tags: [主管端-准考证管理]
+      summary: 下载准考证导入模板（FR-AT-01）
+      responses:
+        '200':
+          description: Excel 模板文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+  /admin/admit-ticket/import:
+    post:
+      tags: [主管端-准考证管理]
+      summary: 准考证导入（仅 xlsx/xls，FR-AT-01）
+      description: 非 xlsx/xls→40003。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, projectId]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                projectId:
+                  type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ImportResultVO' }
+  /admin/admit-ticket/publish:
+    post:
+      tags: [主管端-准考证管理]
+      summary: 发布准考证并设打印时间（FR-AT-02 / OP-AT-01）
+      description: 打印开始/截止时间必填(10001)，截止>开始(10002)；无数据→40005。发布后进度 SUCCESS→ARRANGED。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdmitPublishDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/admit-ticket/print-window:
+    get:
+      tags: [主管端-准考证管理]
+      summary: 查询准考证打印时间
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功；未设置时返回项目 ID 与空时间字段
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AdmitPrintWindowVO' }
+    post:
+      tags: [主管端-准考证管理]
+      summary: 保存准考证打印时间
+      description: 仅新增或更新项目打印窗口，不改变发布状态或报名进度；开始、截止时间必填，且截止必须晚于开始。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdmitPrintWindowDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  # ============================================================
+  # 主管端 - 成绩管理 FR-SE-01~03 / FR-SR-01~02
+  # ============================================================
+  /admin/score-entry/list:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 成绩查询（默认不显示，须筛选，FR-SE-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: examTerm
+          in: query
+          schema: { type: string, description: 考期（与其他条件至少提供一项） }
+        - name: projectId
+          in: query
+          schema: { type: string }
+        - name: projectType
+          in: query
+          schema: { type: string }
+        - name: projectName
+          in: query
+          schema: { type: string, maxLength: 100 }
+        - name: status
+          in: query
+          schema: { type: string, enum: ['0', '1'] }
+        - name: projectName
+          in: query
+          schema: { type: string, description: 项目名称（前缀匹配） }
+        - name: projectType
+          in: query
+          schema: { type: string }
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: publishStatus
+          in: query
+          schema: { type: string, description: ScorePublishStatusEnum }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/ScoreVO' }
+  /admin/score-entry/template:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 下载成绩导入模板（FR-SE-01）
+      responses:
+        '200':
+          description: Excel 模板文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+  /admin/score-entry/import:
+    post:
+      tags: [主管端-成绩管理]
+      summary: 成绩导入（FR-SE-01）
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, examTerm]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                examTerm:
+                  type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ImportResultVO' }
+  /admin/score-entry/pass-line/save:
+    post:
+      tags: [主管端-成绩管理]
+      summary: 设置合格线（FR-SE-02 / DF-06）
+      description: 合格线 0~150(60003)；保存后回写各科合格状态。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PassLineDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultPassLineSaveResultVO' }
+  /admin/score-entry/pass-line/bindings:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 查询设置合格线的考期—项目绑定
+      description: 项目配置考期与已导入成绩中的考期—项目关联共同作为有效绑定来源；考期选定后只读回显项目名称。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultPassLineBindingList' }
+  /admin/score-entry/pass-line/analysis:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 查询设置合格线的历史分析与本期成绩分布
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: examTerm
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultPassLineAnalysisVO' }
+  /admin/score-entry/publish/terms:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 查询可按考期发布的成绩汇总（FR-SE-03）
+      description: 仅返回非取消成绩均为未发布状态的考期，并返回待发布数量及未录入成绩数量；已发布或部分已发布考期不返回。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultScorePublishTermList' }
+  /admin/score-entry/publish:
+    post:
+      tags: [主管端-成绩管理]
+      summary: 发布成绩（FR-SE-03 / OP-SE-01）
+      description: 按整个考期批量发布；所有非取消记录均已录入全部科目成绩才可发布，否则→60004。已发布或部分已发布考期不可发布。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExamTermDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/score-entry/unpublish/terms:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 查询可按考期撤销发布的成绩汇总（FR-SE-03）
+      description: 仅返回存在已发布成绩的考期，并返回该考期已发布成绩数量；未发布考期不返回。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultScorePublishTermList' }
+  /admin/score-entry/unpublish:
+    post:
+      tags: [主管端-成绩管理]
+      summary: 撤销发布成绩（FR-SE-03 / OP-SE-02）
+      description: 按整个考期批量将全部已发布记录改回未发布；撤销后考生端不可查看，直至重新发布。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExamTermDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/score-entry/cancel:
+    post:
+      tags: [主管端-成绩管理]
+      summary: 取消成绩（FR-SE-03 / OP-SE-03）
+      description: 取消须填原因(10001)；保留原始记录，标记已取消（DF-05）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScoreCancelDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/score-review/reviewable-subjects/save:
+    post:
+      tags: [主管端-成绩管理]
+      summary: 设置可复核科目与申请时间范围（FR-SR-01）
+      description: 前置：考期=报名结束；控制个人端复核申请窗口（联动9.8）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviewableSubjectsDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/score-review/reviewable-subjects/terms:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 查询可设置复核科目的考期
+      description: 仅返回至少关联一个报名结束项目的考期，同考期按考期去重。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ReviewableSubjectTermVO' }
+  /admin/score-review/reviewable-subjects:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 查询考期下可设置复核的项目科目
+      parameters:
+        - name: examTerm
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ReviewableSubjectVO' }
+  /admin/score-review/list:
+    get:
+      tags: [主管端-成绩管理]
+      summary: 复核申请列表（FR-SR-02）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: projectId
+          in: query
+          schema: { type: string }
+        - name: projectType
+          in: query
+          schema: { type: string }
+        - name: examTerm
+          in: query
+          schema: { type: string }
+        - name: admitNo
+          in: query
+          schema: { type: string }
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string, description: 身份证号精确匹配 }
+        - name: examTerm
+          in: query
+          schema: { type: string }
+        - name: subjectName
+          in: query
+          schema: { type: string }
+        - name: reviewStatus
+          in: query
+          schema: { type: string, description: ReviewStatusEnum }
+        - name: reviewConclusion
+          in: query
+          schema: { type: string, description: UNREVIEWED / SCORE_CORRECT / SCORE_WRONG }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/ReviewDetailVO' }
+  /admin/score-review/register-publish:
+    post:
+      tags: [主管端-成绩管理]
+      summary: 登记并发布复核结果（FR-SR-02 / OP-SR-01）
+      description: 登记复核成绩0~150(60003) + 核查结果（成绩无误/有误，必选 70001）；发布后处理状态→已处理。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviewRegisterDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  # ============================================================
+  # 主管端 - 考后核查 FR-PEC-S-01 / FR-PEC-Q-01
+  # ============================================================
+  /admin/check-project/list:
+    get:
+      tags: [主管端-考后核查]
+      summary: 检查项目列表（FR-PEC-S-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: projectId
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/CheckProjectVO' }
+  /admin/check-project/save:
+    post:
+      tags: [主管端-考后核查]
+      summary: 添加/修改核查项目（FR-PEC-S-01）
+      description: 核查范围自定义须 最低分≤最高分(70002)；区域「进行中」后锁定环节。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckProjectSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 核查项目 id }
+  /admin/check-project/flow/save:
+    post:
+      tags: [主管端-考后核查]
+      summary: 设置核查流程环节（按报名地区，FR-PEC-S-01）
+      description: 每个 FJ_CITY 福建报名地市至少一个环节(70002)，不接受全国 AREA 或区县编码。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckFlowSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/check-project/batch-flow:
+    post:
+      tags: [主管端-考后核查]
+      summary: 批量设置流程（须先勾选项目，FR-PEC-S-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckFlowBatchSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/check-project/flow/batch-save:
+    post:
+      tags: [主管端-考后核查]
+      summary: 批量保存区域核查流程（FR-PEC-S-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckFlowBatchSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/post-exam-check/list:
+    get:
+      tags: [主管端-考后核查]
+      summary: 考后资格核查人员查询（FR-PEC-Q-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: checkProjectId
+          in: query
+          schema: { type: string }
+        - name: areaCode
+          in: query
+          description: FJ_CITY 福建报名地市编码（不含平潭）
+          schema: { type: string }
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: reason
+          in: query
+          schema: { type: string }
+        - name: checkStep
+          in: query
+          schema: { type: string, description: CheckStepEnum }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/CheckRecordVO' }
+  /admin/post-exam-check/audit:
+    post:
+      tags: [主管端-考后核查]
+      summary: 考后资格核查审核（FR-PEC-Q-01 / OP-PEC-01）
+      description: 核查环节自动带入；审核结果（通过/不通过/退回补正）必选(70001)；按 CHECK_STEP_FLOW 流转。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckAuditDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/post-exam-check/return:
+    post:
+      tags: [主管端-考后核查]
+      summary: 退回本环节（FR-PEC-Q-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckReturnDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/post-exam-check/one-click-pass:
+    post:
+      tags: [主管端-考后核查]
+      summary: 一键核查通过（需确认，FR-PEC-Q-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdsDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/post-exam-check/set-time:
+    post:
+      tags: [主管端-考后核查]
+      summary: 设置核查时间（FR-PEC-Q-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResultObject' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/post-exam-check/export:
+    get:
+      tags: [主管端-考后核查]
+      summary: 核查数据导出（FR-PEC-Q-01）
+      parameters:
+        - name: checkProjectId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+
+  # ============================================================
+  # 主管端 - 证书管理 FR-CD-01 / FR-MA-01 / FR-EP-PUSH-01
+  # ============================================================
+  /admin/cert-data/list:
+    get:
+      tags: [主管端-证书管理]
+      summary: 证书数据列表（FR-CD-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: qualName
+          in: query
+          schema: { type: string }
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, description: CertStatusEnum }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/CertDataVO' }
+  /admin/cert-data/save:
+    post:
+      tags: [主管端-证书管理]
+      summary: 编辑证书数据（FR-CD-01）
+      description: 全字段必填；可申请邮寄日期闭区间精确到秒，结束晚于开始→70003。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CertDataSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/cert-data/template:
+    get:
+      tags: [主管端-证书管理]
+      summary: 下载证书数据模板（FR-CD-01）
+      responses:
+        '200':
+          description: Excel 模板文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+  /admin/cert-data/import:
+    post:
+      tags: [主管端-证书管理]
+      summary: 导入证书数据（FR-CD-01，UI 预留/逻辑待实现）
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ImportResultVO' }
+  /admin/mail-application/list:
+    get:
+      tags: [主管端-证书管理]
+      summary: 邮寄申请列表（只读，FR-MA-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/MailApplicationVO' }
+  /admin/mail-application/export:
+    get:
+      tags: [主管端-证书管理]
+      summary: 邮寄申请导出（FR-MA-01，UI 预留/逻辑待实现）
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+  /admin/ecert-push/list:
+    get:
+      tags: [主管端-证书管理]
+      summary: 电子证照推送记录列表（FR-EP-PUSH-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: pushStatus
+          in: query
+          schema: { type: string, description: EcertPushStatusEnum }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/EcertPushVO' }
+  /admin/ecert-push/edit:
+    post:
+      tags: [主管端-证书管理]
+      summary: 编辑证书信息（FR-EP-PUSH-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResultObject' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/ecert-push/repush:
+    post:
+      tags: [主管端-证书管理]
+      summary: 重新推送（失败/存量待推送，FR-EP-PUSH-01 / OP-EPUSH-02）
+      description: 推送失败→90001（含未上传头像导致失败）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdsDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/ecert-push/cancel:
+    post:
+      tags: [主管端-证书管理]
+      summary: 注销证书（FR-EP-PUSH-01 / OP-EPUSH-01）
+      description: 注销→证书状态注销 + 推送状态恢复未推送并纳入定时重推（DF-08）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EcertCancelDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/ecert-push/log:
+    get:
+      tags: [主管端-证书管理]
+      summary: 查看推送日志（FR-EP-PUSH-01）
+      parameters:
+        - name: certId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/EcertPushLogVO' }
+
+  # ============================================================
+  # 主管端 - 黑名单与历史资料解锁 FR-VIO-01 / FR-BL-01 / FR-CA-01
+  # ============================================================
+  /admin/violation/list:
+    get:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 违纪记录查询（FR-VIO-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: examTerm
+          in: query
+          schema: { type: string }
+        - name: violationType
+          in: query
+          schema: { type: string, description: ViolationTypeEnum }
+        - name: status
+          in: query
+          schema: { type: string, description: ViolationStatusEnum }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/ViolationVO' }
+  /admin/violation/process:
+    post:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 处理违纪（FR-VIO-01）
+      description: 对「未处理」执行处理→已处理；非未处理→30001。虚假学历供考后核查标注。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ViolationProcessDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/violation/import:
+    post:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 违纪导入（FR-VIO-01，UI 预留/逻辑待实现）
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ImportResultVO' }
+  /admin/blacklist/list:
+    get:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 黑名单查询（FR-BL-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+        - name: reason
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/BlacklistVO' }
+  /admin/blacklist/delete:
+    post:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 删除黑名单（需确认，FR-BL-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/clear-archive/list:
+    get:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 历史资料解锁记录查询（FR-CA-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: idCard
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/ArchiveUnlockVO' }
+  /admin/clear-archive/records:
+    get:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 查询历史资料解锁变更记录（FR-CA-01）
+      parameters:
+        - name: personId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ArchiveUnlockVO' }
+  /admin/clear-archive/add:
+    post:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 新增解锁记录（FR-CA-01）
+      description: 选人员 + 解锁范围（个人照片/手写签名/基础信息）+ 操作原因必填(10001)。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UnlockDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/clear-archive/unlock:
+    post:
+      tags: [主管端-黑名单与历史资料解锁]
+      summary: 解除/恢复历史资料锁定（FR-CA-01 / OP-CA-01）
+      description: 须填原因并写变更记录；解除后老考生可个人端更换照片/签名（DF-11）；不删除历史业务数据。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UnlockDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  # ============================================================
+  # 主管端 - 系统管理 FR-SI/DICT/PM/CRC/LOG-01
+  # ============================================================
+  /admin/indicator-lib/list:
+    get:
+      tags: [主管端-系统管理]
+      summary: 指标库列表（FR-SI-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: indicatorName
+          in: query
+          schema: { type: string }
+        - name: category
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/IndicatorLibVO' }
+  /admin/indicator-lib/save:
+    post:
+      tags: [主管端-系统管理]
+      summary: 保存指标库（FR-SI-01）
+      description: category 使用 INFO_CATEGORY 字典编码（如 BASE）；下拉控件须配字典类型(80001)；启用回显须选绑定字段。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IndicatorLibSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 指标 id }
+  /admin/indicator-lib/delete:
+    post:
+      tags: [主管端-系统管理]
+      summary: 删除指标库项（FR-SI-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/dict/type/list:
+    get:
+      tags: [主管端-系统管理]
+      summary: 字典类型列表（FR-DICT-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: keyword
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/DictTypeVO' }
+  /admin/dict/type/save:
+    post:
+      tags: [主管端-系统管理]
+      summary: 保存字典类型（FR-DICT-01，复用 common/dict）
+      description: >-
+        复用 common/dict 能力。字典码 CODE 同库唯一(Service 校验，重复抛「此字典码已存在!」，80001)，
+        非强制大写正则；底层即 /dict/type 接口。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DictTypeSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/dict/type/delete:
+    post:
+      tags: [主管端-系统管理]
+      summary: 删除字典类型（连带删除字典值，FR-DICT-01）
+      description: 删除字典类型连带删除其全部字典值（同事务）并刷新两级缓存。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/dict/item/list:
+    get:
+      tags: [主管端-系统管理]
+      summary: 字典值列表（FR-DICT-01）
+      parameters:
+        - name: typeId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/DictItemVO' }
+  /admin/dict/item/save:
+    post:
+      tags: [主管端-系统管理]
+      summary: 保存字典值（FR-DICT-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DictItemSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/dict/item/delete:
+    post:
+      tags: [主管端-系统管理]
+      summary: 删除字典值（FR-DICT-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  # ============================ 公共-数据字典数据源（复用 common/dict）============================
+  # 以下 /dict/** 为 com.sunnada.registrant.exam.main.common.dict.controller.DictController 既有实现，
+  # 表 T_DICT_TYPE/T_DICT_VALUE 固定于 exam/dict-ddl.sql。/dict/** 已统一为 GET/POST。
+  /dict/type/findDictsPage:
+    get:
+      tags: [公共-数据字典数据源]
+      summary: 字典类型分页查询（FR-DICT-01，复用 common/dict）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - { name: code, in: query, schema: { type: string }, description: 字典码 }
+        - { name: name, in: query, schema: { type: string }, description: 字典名 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list: { type: array, items: { $ref: '#/components/schemas/DictTypeVO' } }
+  /dict/type/selectOne:
+    get:
+      tags: [公共-数据字典数据源]
+      summary: 字典类型详情（复用 common/dict）
+      parameters:
+        - { name: id, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties: { data: { $ref: '#/components/schemas/DictTypeVO' } }
+  /dict/type:
+    post:
+      tags: [公共-数据字典数据源]
+      summary: 新增字典类型（复用 common/dict）
+      description: 字典码 CODE 同库唯一，重复抛「此字典码已存在!」。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DictTypeSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /dict/type/update:
+    post:
+      tags: [公共-数据字典数据源]
+      summary: 修改字典类型（复用 common/dict，仅 POST）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DictTypeSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /dict/type/delete:
+    post:
+      tags: [公共-数据字典数据源]
+      summary: 删除字典类型（连带删除字典值并刷新缓存）
+      parameters:
+        - { name: ids, in: query, required: true, schema: { type: array, items: { type: string } }, description: 字典类型ID集合 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /dict/value/findDetail:
+    get:
+      tags: [公共-数据字典数据源]
+      summary: 字典项明细/数据源查询（含两级缓存，复用 common/dict）★下拉数据源
+      description: 按字典类型ID返回字典项集合（命中本地/Redis 缓存）；下拉、树形指标取数据源。
+      parameters:
+        - { name: typeId, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/DictItemVO' }
+  /dict/value/detailQuery:
+    get:
+      tags: [公共-数据字典数据源]
+      summary: 字典项/子节点查询（树形数据源，复用 common/dict）★三级联动数据源
+      description: 按 typeId/parentKey/key 等条件查询字典项或子节点，支撑地区三级联动等树形取数。
+      parameters:
+        - { name: typeId, in: query, schema: { type: string } }
+        - { name: parentKey, in: query, schema: { type: string }, description: 父节点key，根=-1 }
+        - { name: key, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/DictItemVO' }
+  /dict/value:
+    post:
+      tags: [公共-数据字典数据源]
+      summary: 新增字典值（复用 common/dict）
+      description: 同字典类型下 KEY、VALUE 分别唯一，重复抛「字典键已存在!」/「字典值已存在!」。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DictItemSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /dict/value/update:
+    post:
+      tags: [公共-数据字典数据源]
+      summary: 修改字典值（复用 common/dict，仅 POST）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DictItemSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /dict/value/delete:
+    post:
+      tags: [公共-数据字典数据源]
+      summary: 删除字典值（按 code 刷新缓存）
+      parameters:
+        - { name: ids, in: query, required: true, schema: { type: array, items: { type: string } } }
+        - { name: code, in: query, required: true, schema: { type: string }, description: 所属字典码（用于刷新缓存） }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /dict/value/reflashDistGet:
+    get:
+      tags: [公共-数据字典数据源]
+      summary: 刷新并获取字典缓存（复用 common/dict）
+      description: 按字典码刷新分布式缓存并返回；多节点经 Pub/Sub 同步。
+      parameters:
+        - { name: code, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Result' }
+  /dict/value/refresh:
+    get:
+      tags: [公共-数据字典数据源]
+      summary: 刷新字典缓存（复用 common/dict）
+      parameters:
+        - { name: code, in: query, schema: { type: string }, description: 字典码（空=全量刷新） }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Result' }
+  /admin/payment-merchant/list:
+    get:
+      tags: [主管端-系统管理]
+      summary: 缴费商户绑定列表（FR-PM-01）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/MerchantBindVO' }
+  /admin/payment-merchant/bind:
+    post:
+      tags: [主管端-系统管理]
+      summary: 绑定项目类型↔收费商户（FR-PM-01 / DF-10）
+      description: 同一项目类型不可重复绑定→80002；保存须项目类型与商户均选。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MerchantBindDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/payment-merchant/delete:
+    post:
+      tags: [主管端-系统管理]
+      summary: 删除商户绑定（FR-PM-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/cert-rule/list:
+    get:
+      tags: [主管端-系统管理]
+      summary: 证书规则列表（FR-CRC-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: certType
+          in: query
+          schema: { type: string }
+        - name: applyMajor
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/CertRuleVO' }
+  /admin/cert-rule/save:
+    post:
+      tags: [主管端-系统管理]
+      summary: 保存证书规则（FR-CRC-01）
+      description: 须通过科目数1~10、行数与数量一致且不重复(80003)；同证书类型同专业不可重复(80003)。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CertRuleSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/cert-rule/delete:
+    post:
+      tags: [主管端-系统管理]
+      summary: 删除证书规则（FR-CRC-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/operation-log/list:
+    get:
+      tags: [主管端-系统管理]
+      summary: 操作日志查询（FR-LOG-01，待对接后端）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: beginTime
+          in: query
+          schema: { type: string, format: date-time }
+        - name: endTime
+          in: query
+          schema: { type: string, format: date-time }
+        - name: module
+          in: query
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: operator
+          in: query
+          schema: { type: string }
+        - name: target
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/OperationLogVO' }
+  /admin/operation-log/detail:
+    get:
+      tags: [主管端-系统管理]
+      summary: 操作日志详情（FR-LOG-01）
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/OperationLogVO' }
+  /admin/operation-log/export:
+    get:
+      tags: [主管端-系统管理]
+      summary: 操作日志导出（FR-LOG-01）
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+
+  # ============================================================
+  # 主管端 - 通知公告管理 FR-NOTICE-A-01
+  # ============================================================
+  /admin/notice/list:
+    get:
+      tags: [主管端-通知公告管理]
+      summary: 通知公告列表（FR-NOTICE-A-01）
+      parameters:
+        - $ref: '#/components/parameters/PageNum'
+        - $ref: '#/components/parameters/PageSize'
+        - name: title
+          in: query
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, description: NoticeStatusEnum }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageResult'
+                          - type: object
+                            properties:
+                              list:
+                                type: array
+                                items: { $ref: '#/components/schemas/NoticeVO' }
+  /admin/notice/detail:
+    get:
+      tags: [主管端-通知公告管理]
+      summary: 通知公告详情（FR-NOTICE-A-01）
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/NoticeDetailVO' }
+  /admin/notice/save:
+    post:
+      tags: [主管端-通知公告管理]
+      summary: 新增/编辑通知公告（FR-NOTICE-A-01）
+      description: 标题/类型/内容必填；附件≤5(30005)；定时发布须未来时间(10002)；支持保存草稿/保存并发布/定时发布。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NoticeSaveDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Result'
+                  - type: object
+                    properties:
+                      data: { type: string, description: 公告 id }
+  /admin/notice/publish:
+    post:
+      tags: [主管端-通知公告管理]
+      summary: 发布通知公告（FR-NOTICE-A-01 / OP-NOTICE-01）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+  /admin/notice/batch-delete:
+    post:
+      tags: [主管端-通知公告管理]
+      summary: 批量删除通知公告（FR-NOTICE-A-01）
+      description: 已到达发布时间的公告不可删→80004。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IdsDTO' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultBoolean' }
+
+  /file/preview/{fileId}:
+    get:
+      tags: [通用附件]
+      summary: 预览本人可访问的附件
+      parameters:
+        - in: path
+          name: fileId
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 按原始 Content-Type 返回文件流，Content-Disposition 为 inline
+  /file/download/{fileId}:
+    get:
+      tags: [通用附件]
+      summary: 下载本人可访问的附件
+      parameters:
+        - in: path
+          name: fileId
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 按原始 Content-Type 返回文件流，Content-Disposition 为 attachment
+components:
+  securitySchemes:
+    sessionAuth:
+      type: apiKey
+      in: header
+      name: token
+      description: |
+        登录态令牌。个人端 = JWT + Redis 会话（OAuth2 单点登录后下发）；
+        主管端 = 管理端 CAS 会话（沿用 registrant-exam-manage，模拟登录进入平台）。
+        未登录/失效返回 code=10401，前端跳转登录页。
+
+  parameters:
+    PageNum:
+      name: pageNum
+      in: query
+      required: false
+      description: 页码，默认 1
+      schema:
+        type: integer
+        default: 1
+        minimum: 1
+    PageSize:
+      name: pageSize
+      in: query
+      required: false
+      description: 每页条数，默认 10
+      schema:
+        type: integer
+        default: 10
+        minimum: 1
+        maximum: 200
+
+  schemas:
+    # ---------- 统一返回结构 ----------
+    Result:
+      type: object
+      description: 统一返回体（code/message/data 三段式）
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          description: 0 成功；非 0 见错误码体系
+          example: 0
+        message:
+          type: string
+          example: success
+        data:
+          description: 业务数据，错误时可为 null
+          nullable: true
+    ResultBoolean:
+      allOf:
+        - $ref: '#/components/schemas/Result'
+        - type: object
+          properties:
+            data:
+              type: boolean
+              example: true
+    ResultPassLineBindingList:
+      allOf:
+        - $ref: '#/components/schemas/Result'
+        - type: object
+          properties:
+            data:
+              type: array
+              items: { $ref: '#/components/schemas/PassLineBindingVO' }
+    ResultPassLineAnalysisVO:
+      allOf:
+        - $ref: '#/components/schemas/Result'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/PassLineAnalysisVO' }
+    ResultPassLineSaveResultVO:
+      allOf:
+        - $ref: '#/components/schemas/Result'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/PassLineSaveResultVO' }
+    ResultScorePublishTermList:
+      allOf:
+        - $ref: '#/components/schemas/Result'
+        - type: object
+          properties:
+            data:
+              type: array
+              items: { $ref: '#/components/schemas/ScorePublishTermVO' }
+    ResultObject:
+      allOf:
+        - $ref: '#/components/schemas/Result'
+        - type: object
+          properties:
+            data:
+              type: object
+              additionalProperties: true
+              nullable: true
+    PageResult:
+      type: object
+      description: 统一分页出参
+      properties:
+        list:
+          type: array
+          items:
+            type: object
+        total:
+          type: integer
+          description: 总记录数
+        pageNum:
+          type: integer
+        pageSize:
+          type: integer
+
+    # ---------- 通用入参 ----------
+    IdDTO:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+          description: 主键 id（UUID）
+    IdsDTO:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          items: { type: string }
+          description: 主键 id 集合
+    ProjectIdDTO:
+      type: object
+      required: [projectId]
+      properties:
+        projectId:
+          type: string
+    ExamTermDTO:
+      type: object
+      required: [examTerm]
+      properties:
+        examTerm:
+          type: string
+          description: 考期
+    QuoteLastDTO:
+      type: object
+      required: [projectId, lastProjectId]
+      properties:
+        projectId:
+          type: string
+          description: 当前项目 id（被覆盖方）
+        lastProjectId:
+          type: string
+          description: 引用来源（上期）项目 id
+    BatchStatusDTO:
+      type: object
+      required: [ids, status]
+      properties:
+        ids:
+          type: array
+          items: { type: string }
+        status:
+          type: string
+          description: 目标状态 1=启用 / 0=停用
+
+    # ---------- 认证 ----------
+    LoginUserVO:
+      type: object
+      properties:
+        userId: { type: string, description: 登录账号id（T_USER.ID，仅登录鉴权，非业务考生id） }
+        personId: { type: string, description: 业务考生id（T_PERSON.ID，个人端业务全程使用；主管端登录可为空） }
+        userName: { type: string }
+        idCard: { type: string, description: 证件号码（脱敏） }
+        side: { type: string, enum: [personal, admin], description: 端别 }
+
+    # ---------- 个人端-报名入口 ----------
+    StartApplyDTO:
+      type: object
+      required: [projectId]
+      properties:
+        projectId:
+          type: string
+          description: 考试项目 id（UUID）
+        applyMajor:
+          type: string
+          description: 报考专业（增项类必填）
+    InfoModifyApplyDTO:
+      type: object
+      required: [regId, modifyTypes, fieldValues, reason]
+      properties:
+        regId:
+          type: string
+        modifyTypes:
+          type: array
+          items: { type: string }
+          description: 修改类型（≥1，来源信息修改设置）
+        fieldValues:
+          type: object
+          additionalProperties: true
+          description: 各字段新值
+        reason:
+          type: string
+          maxLength: 500
+          description: 申请理由
+    RegRecordVO:
+      type: object
+      properties:
+        regId: { type: string }
+        projectId: { type: string, description: 报名记录所属项目，用于继续报名时加载项目配置 }
+        projectName: { type: string }
+        projectType: { type: string }
+        projectTypeText: { type: string, description: 项目类型中文名称 }
+        regBeginTime: { type: string, format: date-time }
+        regEndTime: { type: string, format: date-time }
+        progress: { type: string, description: 已转换；ARRANGED 显示「报名成功」 }
+        hasModifyConfig: { type: boolean }
+        admitTicket: { type: boolean, description: 准考证下载入口标志 }
+        idCard: { type: string, description: 证件号码（脱敏 1101**********1234） }
+    RegistrableProjectVO:
+      type: object
+      properties:
+        projectId: { type: string }
+        projectName: { type: string }
+        projectType: { type: string }
+        projectTypeText: { type: string, description: 项目类型中文名称 }
+        examLevel: { type: string }
+        regBeginTime: { type: string, format: date-time }
+        regEndTime: { type: string, format: date-time }
+        canApply: { type: boolean, description: 是否可开始报考 }
+    InfoModifyApplyVO:
+      type: object
+      properties:
+        applyId: { type: string }
+        regId: { type: string }
+        applyTime: { type: string, format: date-time }
+        modifyType: { type: string }
+        auditStatus: { type: string, description: InfoModifyStatusEnum }
+        auditOpinion: { type: string }
+        fields:
+          type: array
+          items:
+            type: object
+            properties:
+              fieldKey: { type: string }
+              fieldName: { type: string }
+              oldValue: { type: string }
+              newValue: { type: string }
+              conclusion: { type: string, description: PASS/REJECT/NO_NEED }
+    AdmitTicketVO:
+      type: object
+      properties:
+        id: { type: string, description: 准考证记录ID（主管端列表） }
+        name: { type: string, description: 考生姓名（主管端列表） }
+        subject: { type: string, description: 科目（主管端列表） }
+        subjectTime: { type: string, description: 科目时间（主管端列表） }
+        examSite: { type: string, description: 考点（主管端列表） }
+        examRoom: { type: string, description: 考场（主管端列表） }
+        seatNo: { type: string, description: 座位号（主管端列表） }
+        importTime: { type: string, description: 导入时间（主管端列表） }
+        printStatus: { type: string, description: 打印状态；未建设逐考生打印流水时固定为未打印 }
+        publishStatus: { type: string, description: 项目准考证发布状态（主管端列表） }
+        candidateName: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        admitNo: { type: string, description: 准考证号 }
+        examAddress: { type: string, description: 考点地址 }
+        subjects:
+          type: array
+          description: 科目安排
+          items:
+            type: object
+            properties:
+              subjectName: { type: string }
+              examTime: { type: string }
+              seatNo: { type: string }
+        notice: { type: string, description: 应试须知 }
+        generated: { type: boolean, description: false 表示「准考证信息暂未生成」 }
+
+    # ---------- 个人端-报名详情流程 ----------
+    ExamFileVO:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        fileType: { type: string, description: NOTICE 须知 / COMMITMENT 承诺书 }
+        title: { type: string }
+        content: { type: string, description: 富文本正文（CLOB） }
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/AttachmentVO' }
+    CommitmentVO:
+      type: object
+      properties:
+        content: { type: string, description: 承诺书正文 }
+        signatureUrl: { type: string, description: 本人手写签名 url（为空需先保存签名） }
+    AttachmentVO:
+      type: object
+      properties:
+        fileId: { type: string }
+        fileName: { type: string }
+        fileUrl: { type: string }
+        fileSize: { type: integer, description: 字节 }
+    RegInfoFormVO:
+      type: object
+      description: 填写报考信息渲染配置 + 正式快照回显
+      properties:
+        regId: { type: string }
+        baseFields:
+          type: array
+          description: 基本信息区字段（含只读身份字段）
+          items: { $ref: '#/components/schemas/FormFieldVO' }
+        applyFields:
+          type: array
+          description: 报考信息区字段
+          items: { $ref: '#/components/schemas/FormFieldVO' }
+        photoUrl: { type: string, description: 回显「我的照片」 }
+        regAreaName: { type: string, description: 后端 FJ_CITY 字典解析的报名地区中文名称 }
+        examAreaName: { type: string, description: 后端 FJ_CITY 字典解析的考区中文名称 }
+        fieldValues:
+          type: object
+          additionalProperties: true
+          description: T_REG 固定报考字段与 T_REG_INDICATOR_VALUE 动态指标值
+        selectedSubjectIds:
+          type: array
+          items: { type: string }
+          description: T_REG_SUBJECT 已保存科目
+        noticeRead: { type: boolean, description: T_REG.NOTICE_READ }
+        commitmentSigned: { type: boolean, description: T_REG.COMMITMENT_SIGNED }
+        majorVerified: { type: boolean, description: T_REG.MAJOR_VERIFIED }
+    FormFieldVO:
+      type: object
+      properties:
+        fieldKey: { type: string }
+        fieldName: { type: string, description: 指标库字段名；用于从个人资料同步基础指标 }
+        showName: { type: string }
+        placeholder: { type: string }
+        controlType: { type: string, description: input/radio/select/date }
+        dictType: { type: string, description: select 控件对应字典类型 }
+        required: { type: boolean }
+        editable: { type: boolean, description: 考生是否可修改 }
+        readOnly: { type: boolean, description: 身份字段只读 }
+        sortNo: { type: integer }
+        value: { description: 草稿回显值, nullable: true }
+    RegInfoSaveDTO:
+      type: object
+      required: [regId, fieldValues]
+      properties:
+        regId: { type: string }
+        proofConditionId: { type: string, nullable: true, description: 当前选择的报考条件配置ID；考全科为空 }
+        fieldValues:
+          type: object
+          additionalProperties: true
+          description: 字段值（只读字段忽略）
+    MajorVerifyDTO:
+      type: object
+      required: [regId, applyMajor, highestEducation]
+      properties:
+        regId: { type: string }
+        applyMajor: { type: string, description: 报考专业 }
+        highestEducation: { type: string, description: 最高学历 }
+    MajorVerifyVO:
+      type: object
+      properties:
+        majorVerified: { type: boolean }
+        message: { type: string }
+    LevelVO:
+      type: object
+      properties:
+        level: { type: string, description: 级别编码 }
+        levelName: { type: string }
+        levelType: { type: string, description: LevelTypeEnum }
+    MajorVO:
+      type: object
+      properties:
+        majorId: { type: string }
+        majorName: { type: string }
+    SubjectVO:
+      type: object
+      properties:
+        subjectId: { type: string }
+        subjectName: { type: string }
+        subjectCode: { type: string }
+        required: { type: boolean, description: true 必选 / false 可选 }
+        selected: { type: boolean, description: 必选默认 true }
+        fixed: { type: boolean, description: 必选 true（不可取消） }
+        fee: { type: number, format: double, description: 收费标准 }
+    SubjectFeeCalcDTO:
+      type: object
+      required: [projectId, selectedSubjectIds]
+      properties:
+        projectId: { type: string }
+        selectedSubjectIds:
+          type: array
+          items: { type: string }
+    ProofConditionVO:
+      type: object
+      properties:
+        id: { type: string }
+        conditionCode: { type: string, description: 自动生成（MS/ZX 前缀） }
+        conditionName: { type: string }
+        applyLevels:
+          type: array
+          items: { type: string }
+          description: 适用级别（排除考全科）
+        conditionType: { type: string }
+        applyMajor: { type: string }
+        description: { type: string }
+        showInPersonal: { type: boolean }
+    ProofMaterialVO:
+      type: object
+      properties:
+        id: { type: string }
+        sortNo: { type: integer, description: 材料排序号 }
+        conditionIds:
+          type: array
+          items: { type: string }
+          description: 关联报考条件ID（材料适用范围唯一来源）
+        materialType: { type: string }
+        description: { type: string, description: 材料说明 }
+        generateType: { type: string, description: 系统生成/考生上传 }
+        required: { type: boolean }
+        allowFormats:
+          type: array
+          items: { type: string }
+          description: 允许格式（jpg/png/pdf 等）
+        uploadCount: { type: integer, description: 上传份数 1~20 }
+        maxSizeMb: { type: integer, description: 单文件大小 1~50MB }
+        status: { type: string }
+        attachments:
+          type: array
+          description: 当前报名记录已保存的材料附件
+          items: { $ref: '#/components/schemas/AttachmentVO' }
+    RegMaterialSaveDTO:
+      type: object
+      required: [regId, materials]
+      properties:
+        regId: { type: string }
+        materials:
+          type: array
+          items: { $ref: '#/components/schemas/MaterialUploadDTO' }
+        performances:
+          type: array
+          description: 项目业绩（工程时长由起止时间自动计算）
+          items:
+            type: object
+            properties:
+              projectName: { type: string }
+              beginDate: { type: string, format: date }
+              endDate: { type: string, format: date }
+    MaterialUploadDTO:
+      type: object
+      required: [proofMaterialId]
+      properties:
+        proofMaterialId: { type: string }
+        fileIds:
+          type: array
+          items: { type: string }
+          description: 必传则非空，份数 1~20
+    RegConfirmVO:
+      type: object
+      properties:
+        baseInfo:
+          type: object
+          additionalProperties: true
+        applyInfo:
+          type: object
+          additionalProperties: true
+        subjects:
+          type: array
+          items: { $ref: '#/components/schemas/SubjectVO' }
+        totalFee: { type: number, format: double }
+    RegReadonlyDetailVO:
+      type: object
+      properties:
+        regId: { type: string }
+        regNo: { type: string }
+        progress: { type: string }
+        steps:
+          type: array
+          items: { $ref: '#/components/schemas/RegProcessVO' }
+        notice: { $ref: '#/components/schemas/ExamFileVO' }
+        commitment: { $ref: '#/components/schemas/CommitmentVO' }
+        registrationInfo: { $ref: '#/components/schemas/RegInfoFormVO' }
+        photoUrl: { type: string }
+        subjects:
+          type: array
+          items: { $ref: '#/components/schemas/SubjectVO' }
+        totalFee: { type: number, format: double }
+        payment: { $ref: '#/components/schemas/RegReadonlyPaymentVO' }
+        proofConditionDescription: { type: string }
+        materials:
+          type: array
+          items: { $ref: '#/components/schemas/RegReadonlyMaterialVO' }
+        performances:
+          type: array
+          items: { $ref: '#/components/schemas/RegPerformanceVO' }
+    RegReadonlyMaterialVO:
+      type: object
+      properties:
+        proofMaterialId: { type: string }
+        materialName: { type: string }
+        required: { type: boolean }
+        registrationForm: { type: boolean }
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/AttachmentVO' }
+    RegReadonlyPaymentVO:
+      type: object
+      properties:
+        orderNo: { type: string }
+        amount: { type: number, format: double }
+        orderStatus: { type: string, description: PAID }
+        payTime: { type: string, format: date-time }
+        payChannel: { type: string }
+        nonTaxBillNo: { type: string }
+    RegPerformanceVO:
+      type: object
+      properties:
+        id: { type: string }
+        projectName: { type: string }
+        position: { type: string }
+        startTime: { type: string }
+        endTime: { type: string }
+        durationMonths: { type: integer }
+    RegSubmitDTO:
+      type: object
+      required: [regId, confirmed]
+      properties:
+        regId: { type: string }
+        confirmed: { type: boolean, description: 须勾选确认无误（true） }
+        materials:
+          type: array
+          items: { $ref: '#/components/schemas/MaterialUploadDTO' }
+    RegSubmitResultVO:
+      type: object
+      properties:
+        regNo: { type: string, description: 报名序号 }
+        totalFee: { type: number, format: double, description: 待缴费金额 }
+        progress: { type: string, description: WAIT_PAY }
+    PayCreateDTO:
+      type: object
+      required: [regId, amount]
+      properties:
+        regId: { type: string }
+        amount:
+          type: number
+          format: double
+          description: 前端展示金额，后端重算比对防篡改
+    PayOrderVO:
+      type: object
+      properties:
+        orderNo: { type: string }
+        regNo: { type: string }
+        amount: { type: number, format: double }
+        merchantId: { type: string }
+        merchantName: { type: string, description: 收费商户中文名称 }
+        orderStatus: { type: string, description: 待支付/已支付/已关闭 }
+        orderStatusText: { type: string, description: 订单状态中文名称 }
+        subjectDetails:
+          type: array
+          description: 报名时保存的报考科目及单科金额
+          items: { $ref: '#/components/schemas/PayOrderSubjectVO' }
+        payUrl: { type: string, description: 支付跳转地址 }
+        createTime: { type: string, format: date-time }
+    PayOrderSubjectVO:
+      type: object
+      properties:
+        subjectName: { type: string, description: 报考科目名称 }
+        fee: { type: number, format: double, description: 单科金额（元） }
+
+    # ---------- 个人端-我的资料 ----------
+    ProfileVO:
+      type: object
+      description: 我的信息（数据源 T_PERSON；身份字段只读，来源数字身份平台）
+      properties:
+        personId: { type: string, description: 业务考生id（T_PERSON.ID） }
+        name: { type: string, description: 只读 }
+        idType: { type: string, description: 只读 }
+        idCard: { type: string, description: 只读（详情页不脱敏，列表脱敏） }
+        birthday: { type: string, format: date, description: 只读 }
+        mobile: { type: string, description: 只读 }
+        sex: { type: string }
+        nation: { type: string, description: 为空须补填 }
+        email: { type: string }
+        areaCode: { type: string }
+        address: { type: string }
+        photoUrl: { type: string, description: 证件照 Base64 data URL（data:image/...;base64,...） }
+        signatureUrl: { type: string, description: 手写签名 Base64 data URL（data:image/...;base64,...） }
+        oldCandidate: { type: boolean, description: 是否老考生 }
+        photoLocked: { type: boolean }
+        signatureLocked: { type: boolean }
+    ProfileSaveDTO:
+      type: object
+      required: [nation]
+      description: 仅可编辑字段；身份字段即使传入也被忽略（DF-01）
+      properties:
+        sex: { type: string, description: 字典 男/女 }
+        nation: { type: string, description: 民族字典（为空须补填） }
+        email: { type: string, format: email }
+        areaCode: { type: string, description: 地区三级联动字典 }
+        address: { type: string, maxLength: 200 }
+
+    # ---------- 个人端-成绩与复核 ----------
+    ScoreVO:
+      type: object
+      properties:
+        scoreId: { type: string }
+        projectId: { type: string }
+        examTerm: { type: string }
+        projectName: { type: string }
+        projectType: { type: string, description: 项目类型编码 }
+        projectTypeText: { type: string, description: 项目类型中文名称，由后端字典翻译返回 }
+        name: { type: string }
+        idCard: { type: string }
+        applyLevel: { type: string, description: 报考级别中文快照 }
+        applyMajor: { type: string, description: 报考专业中文名称 }
+        admitNo: { type: string, description: 准考证号 }
+        subjectScores:
+          type: array
+          items: { $ref: '#/components/schemas/SubjectScoreVO' }
+        publishStatus: { type: string, description: 成绩发布状态中文（未发布、已发布、已取消） }
+        reviewApplied: { type: boolean }
+        reviewWindowOpen: { type: boolean }
+        allowReview: { type: boolean }
+    SubjectScoreVO:
+      type: object
+      properties:
+        subjectId: { type: string }
+        subjectName: { type: string }
+        originScore: { type: integer, description: 原成绩 0~150 }
+        reviewScore: { type: integer, description: 复核成绩 }
+        passLine: { type: integer, description: 合格线 0~150 }
+        qualified: { type: string, description: 1=合格 / 0=不合格 }
+    ScoreDetailVO:
+      allOf:
+        - $ref: '#/components/schemas/ScoreVO'
+        - type: object
+          properties:
+            cancelInfo:
+              type: object
+              nullable: true
+              description: 已取消时返回
+              properties:
+                cancelReason: { type: string }
+                cancelTime: { type: string, format: date-time }
+                operator: { type: string }
+    ReviewApplyDTO:
+      type: object
+      required: [scoreId, subjectIds, reason]
+      properties:
+        scoreId: { type: string }
+        subjectIds:
+          type: array
+          items: { type: string }
+          description: 均须不合格
+        reason:
+          type: string
+          maxLength: 2000
+          description: 复核理由（≤2000 字）
+    ReviewDetailVO:
+      type: object
+      properties:
+        reviewId: { type: string }
+        scoreId: { type: string }
+        examTerm: { type: string }
+        name: { type: string }
+        idCard: { type: string }
+        projectType: { type: string, description: 项目类型编码 }
+        projectTypeText: { type: string, description: 项目类型中文名称，由后端返回 }
+        admitNo: { type: string, description: 准考证号 }
+        mode: { type: string, enum: [apply, result] }
+        reviewStatus: { type: string, description: ReviewStatusEnum }
+        reviewConclusion: { type: string, description: ReviewConclusionEnum（成绩无误/成绩有误） }
+        reason: { type: string }
+        subjectName: { type: string, description: 复核科目名称，多个科目以顿号分隔 }
+        subjects:
+          type: array
+          items:
+            type: object
+            properties:
+              subjectName: { type: string }
+              originScore: { type: integer }
+              reviewScore: { type: integer }
+
+    # ---------- 个人端-证书邮寄 ----------
+    CertMailQualVO:
+      type: object
+      properties:
+        certId: { type: string }
+        qualName: { type: string, description: 资格名称 }
+        major: { type: string }
+        issueStatus: { type: string, description: 发放状态 }
+        status: { type: string, description: CertStatusEnum 可申请/已申请/不可申请 }
+        mailBeginTime: { type: string, format: date-time }
+        mailEndTime: { type: string, format: date-time }
+        action: { type: string, description: 申请/编辑/查看/无 }
+    MailApplyDTO:
+      type: object
+      required: [certId, receiver, phone, address]
+      properties:
+        certId: { type: string }
+        receiver: { type: string, maxLength: 50, description: 收件人 }
+        phone: { type: string, description: 联系电话（手机号校验） }
+        address: { type: string, maxLength: 200, description: 收件地址 }
+
+    # ---------- 通知公告 ----------
+    NoticeVO:
+      type: object
+      properties:
+        id: { type: string }
+        title: { type: string }
+        type: { type: string }
+        publishTime: { type: string, format: date-time }
+        status: { type: string, description: NoticeStatusEnum（主管端） }
+        readFlag: { type: boolean, description: 个人端是否已读 }
+        targetType: { type: string, description: 全部用户/指定用户/指定项目（主管端） }
+    NoticeDetailVO:
+      allOf:
+        - $ref: '#/components/schemas/NoticeVO'
+        - type: object
+          properties:
+            targetIds:
+              type: array
+              items: { type: string }
+              description: 主管端编辑回显的指定用户或考试项目 ID；个人端不返回
+            content: { type: string, description: 富文本内容（CLOB） }
+            attachments:
+              type: array
+              items: { $ref: '#/components/schemas/AttachmentVO' }
+    NoticeSaveDTO:
+      type: object
+      required: [title, type, content, targetType]
+      properties:
+        id: { type: string }
+        title: { type: string, maxLength: 100 }
+        type: { type: string, description: 字典类型 }
+        content: { type: string, description: 富文本内容 }
+        targetType: { type: string, description: 全部用户/指定用户/指定项目 }
+        targetIds:
+          type: array
+          items: { type: string }
+          description: 指定用户/项目时的目标 id；指定项目至少选择一个有效考试项目
+        publishMode: { type: string, description: DRAFT 草稿 / PUBLISH 保存并发布 / SCHEDULED 定时发布 }
+        publishTime: { type: string, format: date-time, description: 定时发布须未来时间 }
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/AttachmentVO' }
+
+    # ---------- 机考模拟 ----------
+    MockEntryVO:
+      type: object
+      properties:
+        available: { type: boolean, description: 是否存在可跳转的启用配置 }
+        entryUrl: { type: string, description: available=true 时返回配置的跳转地址 }
+        message: { type: string, description: 当前配置状态说明 }
+
+    # ---------- 主管端-考试项目 ----------
+    ExamProjectVO:
+      type: object
+      properties:
+        id: { type: string }
+        projectName: { type: string }
+        projectType: { type: string }
+        examLevel: { type: string }
+        examTerm: { type: string }
+        examCode: { type: string, description: 考试代码（后台按年度流水号生成） }
+        merchantId: { type: string, description: 收费商户（自动关联） }
+        merchantName: { type: string, description: 关联商户中文名称 }
+        regBeginTime: { type: string, format: date-time }
+        regEndTime: { type: string, format: date-time }
+        status: { type: string, description: ExamProjectStatusEnum }
+        statusText: { type: string, description: 项目状态中文名称 }
+        rollingExam: { type: boolean }
+        allowCertified: { type: boolean }
+        createTime: { type: string, format: date-time }
+        publishTime: { type: string, format: date-time }
+        updateTime: { type: string, format: date-time, description: 项目最近更新时间 }
+    ExamProjectSaveDTO:
+      type: object
+      required: [projectName, projectType, examLevel, examTerm, regBeginTime, regEndTime]
+      properties:
+        id: { type: string, description: 编辑时必填且须为定制中 }
+        projectName: { type: string, maxLength: 100 }
+        projectType: { type: string, description: 决定商户自动关联 }
+        examLevel: { type: string, description: 层级 }
+        examTerm: { type: string, description: 考期 }
+        regBeginTime: { type: string, format: date-time }
+        regEndTime: { type: string, format: date-time, description: '> regBeginTime' }
+        rollingExam: { type: boolean }
+        allowCertified: { type: boolean }
+        processes:
+          type: array
+          description: 项目流程（时间与启用，支持批量设置）
+          items:
+            type: object
+            additionalProperties: true
+    ProjectStatusDTO:
+      type: object
+      required: [projectId, targetStatus, reason]
+      properties:
+        projectId: { type: string }
+        targetStatus: { type: string, description: ExamProjectStatusEnum，不可为 PUBLISHED；PUBLISHED→REG_FINISHED 可用于提前结束报名，正常到期由系统自动流转 }
+        reason: { type: string, maxLength: 100, description: 变更原因 }
+
+    # ---------- 主管端-项目配置 ----------
+    ExamFileSaveDTO:
+      type: object
+      required: [projectId, fileType, title, content]
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        fileType: { type: string, description: NOTICE/COMMITMENT }
+        title: { type: string, maxLength: 100 }
+        content: { type: string, description: 富文本（CLOB） }
+        attachments:
+          type: array
+          maxItems: 5
+          items: { $ref: '#/components/schemas/AttachmentVO' }
+    IndicatorItemVO:
+      type: object
+      properties:
+        id: { type: string }
+        indicatorId: { type: string }
+        showName: { type: string }
+        placeholder: { type: string }
+        controlType: { type: string }
+        dictType: { type: string }
+        required: { type: boolean }
+        editable: { type: boolean }
+        baseIndicator: { type: boolean, description: 基础指标不可修改 }
+        sortNo: { type: integer }
+    RegIndicatorSaveDTO:
+      type: object
+      required: [projectId, items]
+      properties:
+        projectId: { type: string }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [indicatorId, showName, controlType]
+            properties:
+              indicatorId: { type: string }
+              showName: { type: string }
+              placeholder: { type: string }
+              controlType: { type: string, description: input/radio/select/date；select 须配字典类型 }
+              dictType: { type: string }
+              required: { type: boolean }
+              editable: { type: boolean }
+              sortNo: { type: integer }
+    RegIndicatorUpdateDTO:
+      type: object
+      required: [projectId, item]
+      properties:
+        projectId: { type: string }
+        item:
+          type: object
+          required: [id, indicatorId]
+          additionalProperties: true
+    RegProcessVO:
+      type: object
+      properties:
+        id: { type: string }
+        activityCode: { type: string, description: 7 固定活动之一 }
+        activityName: { type: string }
+        sortNo: { type: integer }
+        tip: { type: string, description: 温馨提示 }
+        beginTime: { type: string, format: date-time }
+        endTime: { type: string, format: date-time }
+        allowModify: { type: boolean, description: 是否允许考生修改报考 }
+        enabled: { type: boolean }
+        extraConfig:
+          type: object
+          additionalProperties: true
+          description: 专项设置（报考信息/证明材料/信息确认/缴费）
+    RegProcessSaveDTO:
+      type: object
+      required: [projectId, processes]
+      properties:
+        projectId: { type: string }
+          processes:
+            type: array
+            items: { $ref: '#/components/schemas/RegProcessVO' }
+    RegProcessUpdateDTO:
+      type: object
+      required: [projectId, process]
+      properties:
+        projectId: { type: string }
+        process: { $ref: '#/components/schemas/RegProcessVO' }
+    SubjectConfigVO:
+      type: object
+      properties:
+        id: { type: string }
+        standardName: { type: string, description: 标准科目名（与证书规则一致） }
+        showName: { type: string }
+        subjectCode: { type: string }
+        subjectType: { type: string }
+        subjectNature: { type: string, description: 科目性质 }
+        merchantId: { type: string, description: 收费商户（自动回填） }
+        merchantName: { type: string, description: 收费商户中文名称 }
+        fee: { type: number, format: double }
+        examBeginTime: { type: string, format: date-time }
+        examEndTime: { type: string, format: date-time }
+        nonTaxItemCode: { type: string, description: 非税收费项目码 }
+        status: { type: string }
+    SubjectStandardOptionVO:
+      type: object
+      required: [standardName, subjectCodePrefix]
+      properties:
+        standardName: { type: string, description: 证书规则取证科目名称 }
+        subjectCodePrefix: { type: string, description: 项目类型字典 MAPPING_KEY 配置的科目代码前缀 }
+    SubjectSaveDTO:
+      type: object
+      required: [projectId, standardName, fee]
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        standardName: { type: string, description: 必填，必须取自项目类型映射资格证书的证书规则 }
+        showName: { type: string, description: 非必填，页面展示科目名称 }
+        subjectCode: { type: string, description: 服务端按项目类型字典 MAPPING_KEY 自动生成，客户端传值忽略 }
+        subjectType: { type: string }
+        subjectNature: { type: string, description: SUBJECT_NATURE 字典键：PUBLIC/MAJOR }
+        fee: { type: number, format: double, minimum: 0 }
+        examBeginTime: { type: string, format: date-time }
+        examEndTime: { type: string, format: date-time, description: 与 examBeginTime 均有值时须晚于开始时间 }
+        nonTaxItemCode: { type: string }
+        status: { type: string }
+    ExamLevelVO:
+      type: object
+      properties:
+        id: { type: string }
+        levelCode: { type: string, description: 系统按级别类型生成的三位级别代码 }
+        levelName: { type: string }
+        levelType: { type: string, description: LevelTypeEnum }
+        rollingYears: { type: integer, description: 成绩滚动年限（仅考全科且项目开启滚动） }
+        enabled: { type: boolean }
+    ExamLevelSaveDTO:
+      type: object
+      required: [projectId, levelName, levelType]
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        levelName: { type: string }
+        levelType: { type: string, description: FULL/EXEMPT_ONE/EXEMPT_TWO/ADDITIONAL }
+        rollingYears: { type: integer }
+        enabled: { type: boolean }
+    ExamMajorVO:
+      type: object
+      properties:
+        id: { type: string }
+        levelId: { type: string }
+        majorCode: { type: string }
+        majorName: { type: string }
+        requiredSubjectIds:
+          type: array
+          items: { type: string }
+        optionalSubjectIds:
+          type: array
+          items: { type: string }
+    ExamMajorSaveDTO:
+      type: object
+      required: [projectId, levelId, majorCode, majorName]
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        levelId: { type: string }
+        majorCode: { type: string }
+        majorName: { type: string, description: 同级别不可重复 }
+        requiredSubjectIds:
+          type: array
+          items: { type: string }
+        optionalSubjectIds:
+          type: array
+          items: { type: string }
+    ProofConditionSaveDTO:
+      type: object
+      required: [projectId, conditionName, applyLevels, conditionType]
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        conditionName: { type: string }
+        applyLevels:
+          type: array
+          items: { type: string }
+          description: 排除考全科
+        conditionType: { type: string }
+        applyMajor: { type: string }
+        description: { type: string }
+        showInPersonal: { type: boolean }
+    ProofMaterialSaveDTO:
+      type: object
+      required: [projectId, materialType, generateType, conditionIds, uploadCount, maxSizeMb]
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        materialType: { type: string }
+        description: { type: string, description: 材料说明 }
+        generateType: { type: string, description: 报名申请表固定=系统生成 }
+        conditionIds:
+          type: array
+          items: { type: string }
+          minItems: 1
+          description: 关联报考条件（多选，至少选择一项）
+        required: { type: boolean }
+        allowFormats:
+          type: array
+          items: { type: string }
+        uploadCount: { type: integer, minimum: 1, maximum: 20 }
+        maxSizeMb: { type: integer, minimum: 1, maximum: 50 }
+        status: { type: string }
+    ProofMaterialMoveDTO:
+      type: object
+      required: [id, direction]
+      properties:
+        id: { type: string, description: 证明材料ID }
+        direction: { type: string, enum: [UP, DOWN], description: 相邻移动方向 }
+
+    # ---------- 主管端-报名信息 ----------
+    RegInfoVO:
+      type: object
+      properties:
+        regId: { type: string }
+        regNo: { type: string }
+        name: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        applyMajor: { type: string }
+        examLevel: { type: string }
+        regArea: { type: string }
+        regTime: { type: string, format: date-time, description: 报名时间 }
+        progress: { type: string, description: RegProgressEnum }
+        candidateType: { type: string, description: 新考生/老考生 }
+        scorePublished: { type: boolean }
+        totalFee: { type: number, format: double }
+    RegBaseInfoUpdateDTO:
+      type: object
+      required: [regId]
+      properties:
+        regId: { type: string }
+        fieldValues:
+          type: object
+          additionalProperties: true
+          description: 基本信息字段（不含报考信息与报考科目）
+    ReplaceMajorDTO:
+      type: object
+      required: [regId, newMajorId]
+      properties:
+        regId: { type: string }
+        newMajorId: { type: string }
+
+    # ---------- 主管端-信息修改 ----------
+    InfoModifySettingVO:
+      type: object
+      properties:
+        id: { type: string }
+        category: { type: string, description: 信息大类 }
+        infoItem: { type: string, description: 信息项目 }
+        typeName: { type: string }
+        autoAudit: { type: boolean, description: 是否自动审核 }
+        applyDescription: { type: string }
+        status: { type: string }
+    InfoModifySettingSaveDTO:
+      type: object
+      required: [projectId, category, infoItem, typeName]
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        category: { type: string }
+        infoItem: { type: string }
+        typeName: { type: string }
+        autoAudit: { type: boolean }
+        applyDescription: { type: string }
+        status: { type: string }
+    InfoModifyAuditDTO:
+      type: object
+      required: [applyId, fieldResults]
+      properties:
+        applyId: { type: string }
+        fieldResults:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [fieldKey, conclusion]
+            properties:
+              fieldKey: { type: string }
+              conclusion: { type: string, description: PASS/REJECT（自动审核=NO_NEED） }
+              opinion: { type: string, description: 审核意见 }
+
+    # ---------- 主管端-准考证 ----------
+    AdmitPublishDTO:
+      type: object
+      required: [projectId, printBeginTime, printEndTime]
+      properties:
+        projectId: { type: string }
+        printBeginTime: { type: string, format: date-time }
+        printEndTime: { type: string, format: date-time, description: '> printBeginTime' }
+    AdmitPrintWindowDTO:
+      type: object
+      required: [projectId, printBeginTime, printEndTime]
+      properties:
+        projectId: { type: string }
+        printBeginTime: { type: string, format: date-time }
+        printEndTime: { type: string, format: date-time, description: '> printBeginTime' }
+    AdmitPrintWindowVO:
+      type: object
+      properties:
+        projectId: { type: string }
+        printBeginTime: { type: string, format: date-time, nullable: true }
+        printEndTime: { type: string, format: date-time, nullable: true }
+    ImportResultVO:
+      type: object
+      properties:
+        total: { type: integer }
+        success: { type: integer }
+        fail: { type: integer }
+        failDetails:
+          type: array
+          items:
+            type: object
+            properties:
+              row: { type: integer }
+              reason: { type: string }
+
+    # ---------- 主管端-成绩管理 ----------
+    PassLineDTO:
+      type: object
+      required: [examTerm, lines]
+      properties:
+        examTerm: { type: string }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [subjectId, subjectName, passLine]
+            properties:
+              subjectId: { type: string }
+              subjectName: { type: string, description: 科目名称；保存时按名称匹配成绩明细 }
+              passLine: { type: integer, minimum: 0, maximum: 150 }
+    PassLineBindingVO:
+      type: object
+      properties:
+        examTerm: { type: string }
+        projectId: { type: string }
+        projectName: { type: string }
+    PassLineScoreBucketVO:
+      type: object
+      properties:
+        score: { type: number }
+        count: { type: integer }
+    PassLineCurrentVO:
+      type: object
+      properties:
+        major: { type: string }
+        subjectId: { type: string }
+        subjectName: { type: string }
+        passLine: { type: number, minimum: 0, maximum: 150 }
+        averageScore: { type: number, nullable: true }
+        computerTakerCount: { type: integer, description: 原成绩非空的机考人数 }
+        paperTakerCount: { type: integer, description: 原成绩非空的纸考人数 }
+        computerScoreBuckets: { type: array, items: { $ref: '#/components/schemas/PassLineScoreBucketVO' } }
+        paperScoreBuckets: { type: array, items: { $ref: '#/components/schemas/PassLineScoreBucketVO' } }
+    PassLineHistoryVO:
+      type: object
+      properties:
+        major: { type: string }
+        subjectName: { type: string }
+        averageScore: { type: number }
+        maxScore: { type: number }
+        minScore: { type: number }
+        lastPassLine: { type: number, nullable: true }
+        computerPassRate: { type: number, nullable: true, description: 百分比数值；无数据为 null }
+        paperPassRate: { type: number, nullable: true, description: 百分比数值；无数据为 null }
+    PassLineAnalysisVO:
+      type: object
+      properties:
+        examTerm: { type: string }
+        projectId: { type: string }
+        projectName: { type: string }
+        projectType: { type: string }
+        historyRows: { type: array, items: { $ref: '#/components/schemas/PassLineHistoryVO' } }
+        currentRows: { type: array, items: { $ref: '#/components/schemas/PassLineCurrentVO' } }
+    PassLineSaveResultVO:
+      type: object
+      properties:
+        savedLineCount: { type: integer }
+        updatedSubjectScoreCount: { type: integer }
+        noScoreDetails: { type: boolean }
+    ScorePublishTermVO:
+      type: object
+      properties:
+        examTerm: { type: string, description: 考期 }
+        activeScoreCount: { type: integer, description: 考期下非已取消成绩记录数 }
+        pendingPublishCount: { type: integer, description: 待批量发布的成绩记录数 }
+        publishedScoreCount: { type: integer, description: 已发布、将被批量撤销的成绩记录数 }
+        missingScoreCount: { type: integer, description: 存在未录入科目成绩的记录数 }
+    ScoreCancelDTO:
+      type: object
+      required: [scoreIds, cancelReason]
+      properties:
+        scoreIds:
+          type: array
+          items: { type: string }
+        cancelReason: { type: string, description: 取消原因（必填） }
+    ReviewableSubjectsDTO:
+      type: object
+      required: [examTerm, subjectIds, applyBeginTime, applyEndTime]
+      properties:
+        examTerm: { type: string }
+        subjectIds:
+          type: array
+          items: { type: string }
+          description: 允许复核科目
+        applyBeginTime: { type: string, format: date-time }
+        applyEndTime: { type: string, format: date-time }
+    ReviewableSubjectTermVO:
+      type: object
+      properties:
+        examTerm: { type: string }
+    ReviewableSubjectVO:
+      type: object
+      properties:
+        projectId: { type: string }
+        projectName: { type: string }
+        subjectId: { type: string }
+        subjectName: { type: string }
+        allowReview: { type: string, description: '1=允许复核，0=不允许复核' }
+        applyBeginTime: { type: string, format: date-time }
+        applyEndTime: { type: string, format: date-time }
+    ReviewRegisterDTO:
+      type: object
+      required: [reviewId, reviewConclusion, items]
+      properties:
+        reviewId: { type: string }
+        reviewConclusion: { type: string, description: SCORE_CORRECT 成绩无误 / SCORE_WRONG 成绩有误 }
+        publish: { type: boolean, description: 是否同时发布 }
+        items:
+          type: array
+          items:
+            type: object
+            required: [subjectId, reviewScore]
+            properties:
+              subjectId: { type: string }
+              reviewScore: { type: integer, minimum: 0, maximum: 150 }
+
+    # ---------- 主管端-考后核查 ----------
+    CheckProjectVO:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        projectName: { type: string }
+        projectType: { type: string }
+        examCode: { type: string }
+        projectStatus: { type: string }
+        checkName: { type: string }
+        checkScope: { type: string, description: 全部/合格/不合格/自定义 }
+        minScore: { type: integer }
+        maxScore: { type: integer }
+        checkBeginTime: { type: string, format: date-time }
+        checkEndTime: { type: string, format: date-time }
+        tip: { type: string }
+        status: { type: string }
+        qualifiedTotal: { type: integer, format: int64 }
+        dragInCount: { type: integer, format: int64 }
+        flowSummary: { type: string }
+        areaFlows:
+          type: array
+          items: { $ref: '#/components/schemas/CheckFlowAreaDTO' }
+    CheckProjectSaveDTO:
+      type: object
+      required: [projectId, checkName, checkScope]
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        checkName: { type: string }
+        checkScope: { type: string, description: 全部/合格/不合格/自定义 }
+        minScore: { type: integer, description: 自定义时必填，minScore ≤ maxScore }
+        maxScore: { type: integer }
+        checkBeginTime: { type: string, format: date-time }
+        checkEndTime: { type: string, format: date-time }
+        tip: { type: string }
+        status: { type: string }
+    CheckFlowSaveDTO:
+      type: object
+      required: [checkProjectId, areaFlows]
+      properties:
+        checkProjectId: { type: string }
+        areaFlows:
+          type: array
+          description: 按报名地区配置（每地区≥1 环节）
+          items:
+            type: object
+            required: [areaCode, steps]
+            properties:
+              areaCode: { type: string, description: FJ_CITY 福建考试地市编码（不含平潭） }
+              steps:
+                type: array
+                items: { type: string, description: CheckStepEnum }
+                minItems: 1
+    CheckFlowBatchSaveDTO:
+      type: object
+      required: [projectIds, areaFlows]
+      properties:
+        projectIds:
+          type: array
+          minItems: 1
+          items: { type: string }
+        areaFlows:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/CheckFlowAreaDTO' }
+    CheckRecordVO:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        areaCode: { type: string }
+        currentStep: { type: string, description: CheckStepEnum }
+        fakeEdu: { type: boolean, description: 虚假学历标注（来源违纪管理） }
+    CheckAuditDTO:
+      type: object
+      required: [checkRecordId, auditResult]
+      properties:
+        checkRecordId: { type: string }
+        auditResult: { type: string, description: PASS 通过 / REJECT 不通过 / RETURN 退回补正 }
+        auditOpinion: { type: string }
+    CheckReturnDTO:
+      type: object
+      required: [checkRecordId, reason]
+      properties:
+        checkRecordId: { type: string }
+        reason: { type: string }
+
+    # ---------- 主管端-证书管理 ----------
+    CertDataVO:
+      type: object
+      properties:
+        id: { type: string }
+        qualName: { type: string }
+        major: { type: string }
+        name: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        certNo: { type: string }
+        mailBeginTime: { type: string, format: date-time }
+        mailEndTime: { type: string, format: date-time }
+        status: { type: string, description: CertStatusEnum }
+    CertDataSaveDTO:
+      type: object
+      required: [qualName, major, name, idCard, certNo, mailBeginTime, mailEndTime, status]
+      properties:
+        id: { type: string }
+        qualName: { type: string }
+        major: { type: string }
+        name: { type: string }
+        idCard: { type: string }
+        certNo: { type: string }
+        mailBeginTime: { type: string, format: date-time, description: 精确到秒 }
+        mailEndTime: { type: string, format: date-time, description: '> mailBeginTime' }
+        status: { type: string, description: 可申请/已申请/不可申请 }
+    MailApplicationVO:
+      type: object
+      properties:
+        id: { type: string }
+        certNo: { type: string }
+        name: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        receiver: { type: string }
+        phone: { type: string, description: 脱敏 }
+        address: { type: string }
+        status: { type: string, description: MailStatusEnum }
+        applyTime: { type: string, format: date-time }
+    EcertPushVO:
+      type: object
+      properties:
+        id: { type: string }
+        certId: { type: string }
+        name: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        certNo: { type: string }
+        pushStatus: { type: string, description: EcertPushStatusEnum }
+        certStatus: { type: string, description: EcertCertStatusEnum }
+        hasPhoto: { type: boolean, description: 是否已上传头像（9.13） }
+        lastPushTime: { type: string, format: date-time }
+    EcertPushLogVO:
+      type: object
+      properties:
+        id: { type: string }
+        pushTime: { type: string, format: date-time }
+        result: { type: string }
+        message: { type: string }
+    EcertCancelDTO:
+      type: object
+      required: [certId]
+      properties:
+        certId: { type: string }
+
+    # ---------- 主管端-黑名单 ----------
+    ViolationVO:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        examTerm: { type: string, description: 考期 }
+        projectType: { type: string, description: 项目类型编码（PROJECT_TYPE） }
+        projectTypeText: { type: string, description: 项目类型中文名称 }
+        admitNo: { type: string, description: 准考证号 }
+        violationType: { type: string, description: ViolationTypeEnum }
+        violationTypeText: { type: string, description: 违纪类型中文名称 }
+        processType: { type: string, description: ViolationProcessTypeEnum }
+        processTypeText: { type: string, description: 处理类型中文名称 }
+        status: { type: string, description: ViolationStatusEnum }
+        createTime: { type: string, format: date-time }
+    ViolationProcessDTO:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+        processOpinion: { type: string }
+    BlacklistVO:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        reason: { type: string }
+        createTime: { type: string, format: date-time }
+    ArchiveUnlockVO:
+      type: object
+      properties:
+        id: { type: string }
+        personId: { type: string, description: 业务考生id（T_PERSON.ID） }
+        name: { type: string }
+        idCard: { type: string, description: 脱敏 }
+        scopes:
+          type: array
+          items: { type: string, description: UnlockScopeEnum }
+        reason: { type: string }
+        archiveNo: { type: string, description: 人员档案编号 }
+        unlockScope: { type: string, description: 中文资料范围 }
+        operator: { type: string, description: 中文操作人 }
+        operateTime: { type: string, format: date-time }
+        operation: { type: string, description: UNLOCK/RELOCK }
+        operationText: { type: string, description: 解除锁定/恢复锁定 }
+        locked: { type: boolean }
+        createTime: { type: string, format: date-time }
+    UnlockDTO:
+      type: object
+      required: [personId, scopes, reason]
+      properties:
+        personId: { type: string, description: 业务考生id（T_PERSON.ID） }
+        scopes:
+          type: array
+          items: { type: string, description: PHOTO/SIGNATURE/BASE_INFO }
+        reason: { type: string, description: 操作原因（写变更记录） }
+
+    # ---------- 主管端-系统管理 ----------
+    IndicatorLibVO:
+      type: object
+      properties:
+        id: { type: string }
+        indicatorName: { type: string }
+        category: { type: string, description: 指标类别字典编码(INFO_CATEGORY) }
+        categoryText: { type: string, description: 指标类别中文名称 }
+        fieldKey: { type: string }
+        attrType: { type: string, description: 属性类型编码(BASIC/EXTEND) }
+        attrTypeText: { type: string, description: 属性类型中文名称 }
+        controlType: { type: string }
+        dictType: { type: string, description: 下拉控件须配字典类型 }
+        echoEnabled: { type: boolean, description: 人员信息回显启用 }
+        bindField: { type: string }
+        allowEdit: { type: boolean, description: 是否允许考生修改回显值 }
+        emptyStrategy: { type: string, description: no_echo/show_default/prompt_user }
+        overwriteStrategy: { type: string, description: no_overwrite/always }
+        defaultValue: { type: string }
+    IndicatorLibSaveDTO:
+      type: object
+      required: [indicatorName, category, fieldKey, attrType, controlType]
+      properties:
+        id: { type: string }
+        indicatorName: { type: string }
+        category: { type: string, description: 指标类别字典编码(INFO_CATEGORY) }
+        fieldKey: { type: string }
+        attrType: { type: string, description: 属性类型编码(BASIC/EXTEND) }
+        controlType: { type: string, description: 下拉须配 dictType }
+        dictType: { type: string }
+        echoEnabled: { type: boolean }
+        emptyStrategy: { type: string, description: no_echo/show_default/prompt_user }
+        overwriteStrategy: { type: string, description: no_overwrite/always }
+        allowEdit: { type: boolean, description: 是否允许考生修改回显值 }
+        bindField: { type: string, description: 启用回显须选 }
+        defaultValue: { type: string, description: 为空处理用默认值须填 }
+    DictTypeVO:
+      type: object
+      description: 字典类型（复用 common/dict 的 T_DICT_TYPE）
+      properties:
+        id: { type: string, description: 主键(SYS_GUID) }
+        code: { type: string, description: 字典码（同库唯一，非强制大写正则） }
+        name: { type: string, description: 字典名 }
+        type: { type: string, description: '类型：1=下拉 / 2=树形' }
+        createTime: { type: string, format: date-time }
+        updateTime: { type: string, format: date-time }
+    DictTypeSaveDTO:
+      type: object
+      required: [code, name]
+      properties:
+        id: { type: string, description: 修改时必填 }
+        code: { type: string, description: 字典码（同库唯一，重复抛「此字典码已存在!」；非强制大写正则） }
+        name: { type: string }
+        type: { type: string, description: '1=下拉 / 2=树形' }
+    DictItemVO:
+      type: object
+      description: 字典项（复用 common/dict 的 T_DICT_VALUE，支持树形）
+      properties:
+        id: { type: string }
+        typeId: { type: string, description: 所属字典类型ID }
+        parentKey: { type: string, description: 父节点key（根=-1） }
+        key: { type: string, description: 字典键 }
+        value: { type: string, description: 字典值 }
+        depth: { type: integer, description: 层级 }
+        sort: { type: integer, description: 排序 }
+        fullCode: { type: string, description: 全路径编号 }
+        fullName: { type: string, description: 全称 }
+        mappingKey: { type: string, description: 映射值 }
+        remark: { type: string }
+    DictItemSaveDTO:
+      type: object
+      required: [typeId, key, value]
+      properties:
+        id: { type: string, description: 修改时必填 }
+        typeId: { type: string }
+        parentKey: { type: string, description: 父节点key（根=-1） }
+        key: { type: string, description: 同字典类型下唯一，重复抛「字典键已存在!」 }
+        value: { type: string, description: 同字典类型下唯一，重复抛「字典值已存在!」 }
+        sort: { type: integer }
+        remark: { type: string }
+    MerchantBindVO:
+      type: object
+      properties:
+        id: { type: string }
+        projectType: { type: string }
+        merchantId: { type: string }
+        merchantName: { type: string }
+    MerchantBindDTO:
+      type: object
+      required: [projectType, merchantId]
+      properties:
+        id: { type: string }
+        projectType: { type: string }
+        merchantId: { type: string }
+    CertRuleVO:
+      type: object
+      properties:
+        id: { type: string }
+        certType: { type: string }
+        applyMajor: { type: string }
+        passSubjectCount: { type: integer, description: 须通过科目数 1~10 }
+        levelNote: { type: string, maxLength: 200, description: 适用级别说明 }
+        remark: { type: string, maxLength: 300, description: 备注 }
+        subjectRows:
+          type: array
+          items:
+            type: object
+            properties:
+              standardName: { type: string }
+              subjectName: { type: string }
+              subjectCode: { type: string }
+    CertRuleSaveDTO:
+      type: object
+      required: [certType, applyMajor, passSubjectCount, subjectRows]
+      properties:
+        id: { type: string }
+        certType: { type: string, description: 同类型+专业不可重复 }
+        applyMajor: { type: string }
+        passSubjectCount: { type: integer, minimum: 1, maximum: 10 }
+        levelNote: { type: string, maxLength: 200, description: 适用级别说明 }
+        remark: { type: string, maxLength: 300, description: 备注 }
+        subjectRows:
+          type: array
+          description: 行数==数量且不重复
+          items:
+            type: object
+            required: [standardName]
+            properties:
+              standardName: { type: string }
+              subjectName: { type: string }
+              subjectCode: { type: string }
+    OperationLogVO:
+      type: object
+      properties:
+        id: { type: string }
+        module: { type: string }
+        type: { type: string }
+        operator: { type: string }
+        target: { type: string }
+        operateTime: { type: string, format: date-time }
+        detail: { type: string }
+        traceId: { type: string }

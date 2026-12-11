@@ -1,0 +1,2015 @@
+# 后端详细设计说明书（LLD）—— 福建省建设执业资格考试报名综合服务平台
+
+> 文档性质：本详细设计（Low-Level Design）依据 `spec/3.概要设计.md`、`spec/2.srs.md`（含 `spec/1.需求补充.md`、`spec/1.prd.md`）编写，遵循 **Spec-Kit SRS 配套详细设计规范**，内容可直接指导编码。
+>
+> 编写约束：**不新增、不脑补、不扩展任何业务功能**；100% 对齐前端 `gaia-registrant-exam-web` 与 SRS/PRD。表名/字段对齐 `spec/5.db-design.md` 与 `mgt/mgt-ddl.sql`，**禁止修改表结构、禁止新增字段**。
+>
+> 交付定位：本文档为**中间设计层**，是后续「接口设计文档」「数据库详细设计文档」的素材来源。本文仅在 Controller/Service/Mapper 处给出**局部代码示例**，**不输出完整接口清单、不输出全量建表语句**（另开对话单独生成）。
+>
+> 存量隔离：`registrant-exam-manage`（机构/用户/角色/权限组/URL/栏目/模拟登录）全部保持原样，本文档不涉及该模块任何设计；`mgt/mgt-ddl.sql` 不做任何新增/修改。
+
+---
+
+## 文档控制
+
+| 项 | 内容 |
+|----|------|
+| 文档名称 | 后端详细设计说明书（LLD） |
+| 平台名称 | 福建省建设执业资格考试报名综合服务平台 |
+| 前端工程 | `gaia-registrant-exam-web`（部署 `http://192.168.171.72:5173/#/login`） |
+| 后端工程 | `gaia-registrant-exam`，核心业务模块 `registrant-exam-main` |
+| 上游依据 | `spec/3.概要设计.md`、`spec/2.srs.md`、`spec/1.prd.md`、`spec/1.需求补充.md`、`spec/5.db-design.md`、`exam/dict-ddl.sql`（字典表 DDL，固定） |
+| 技术栈 | Spring Boot 2.7.18 + MyBatis-Plus 3.5.3.2 + JDK 1.8 + Oracle 12c（开发）/ 达梦 DM8（生产）+ Redis + MongoDB GridFS |
+| 基础包 | `com.sunnada.registrant.exam.main` |
+| 版本 | v1.4 |
+| 编制日期 | 2026-07-06 |
+
+> v1.4 修订要点（Graylog 已接入，与概要 v2.4 同步）：应用侧 Graylog GELF **已完成落地**——`logback-gelf 3.0.0`、`logback-custom.xml`（GELF_UDP/ASYNC_GELF，root 已挂载）、`application.yml`（`graylog.*`）、`RegistrantExamApplication.initHostIdentity()`；现网 Input **192.168.171.44:12201 UDP**；详见 §0.7.1。
+>
+> v1.3 修订要点（人员主体重构，与 SRS v2.1 / 概要 v2.3 / 数据库 v1.2 同步）：① `T_USER` 仅登录鉴权（与数字身份认证平台登录用户 1:1，`T_USER.ID` 不作业务考生id）；② 新增考生业务主表 `T_PERSON`（合并原 `T_PERSON_PROFILE`），`T_PERSON.ID`=业务考生id/申请人id，`T_PERSON.USER_ID → T_USER.ID`（1:1）；③ 归属校验/幂等键/PO 字段/上下文统一由 `userId` 改为 `personId`（`HttpContextUtil.getPersonId()`、`reg.getPersonId()` 等），我的信息数据源改为 `T_PERSON`；④ 业务表关联字段 `USER_ID → PERSON_ID`。
+>
+> v1.2 追加要点（仅追加，不删减原内容）：新增 **第 20 章 数据字典复用设计**——主管端字典表配置（FR-DICT-01）完全复用 `registrant-exam-main/common/dict` 已实现模块（`DictController`/服务/Mapper/两级缓存/Pub-Sub/`@Dict` 翻译），字典表 `T_DICT_TYPE`/`T_DICT_VALUE` 以 `exam/dict-ddl.sql` 为准、固定不变、禁改；存量 `PUT`/`DELETE` 字典接口保持原样（"仅 GET/POST"仅约束新建接口）。字典编码以"唯一性校验"为准（第 20 章实测说明优先于 18.2 表述）。
+
+> v1.1 修订要点（与 `spec/2.srs.md` v2.0 / `spec/3.概要设计.md` v2.1 同步）：① **报名进度状态模型修正**——`RegProgressEnum`（考生可见）仅 `WAIT_FILL/WAIT_PAY/SUCCESS` 三态且 `SUCCESS` 为终态，新增 `AdminRegProgressEnum`（主管端考务：`SUCCESS/ARRANGED`，`ARRANGED` 由准考证导入触发、考生端显示报名成功）；② `ErrorCodeEnum` 补齐 SRS v2.0 新增错误码（30006/30007/30008/40006/60005/70004/80005）；③ 新增 0.10 全局展示规则落地（脱敏 GR-01 / 按单位过滤 GR-02 / 排序 GR-03）；④ SRS 章节交叉引用同步至 v2.0 新编号（全局规则=3、功能=4、数据=5、操作=6、状态机=7、异常=8、验收=9、约束=10、联动=11）。
+
+---
+
+## 0. 设计总则与工程约定
+
+### 0.1 交付流水线定位
+
+```text
+PRD(1) → SRS(2) → 概要设计(3) → ★详细设计(4，本文) → 接口设计 → 数据库详细设计 → 编码
+```
+
+- 上游：`spec/3.概要设计.md`（架构/模块划分/分层/全局机制）、`spec/2.srs.md`（FR/DR/OP/ERR/AC 编号）。
+- 本文：补全每个业务包的功能逻辑、执行步骤、字段校验、状态机、关键方法、异常处理。
+- 下游：Controller 片段 + 错误码 → 接口文档；PO 字段 + 枚举 + 双库约定 → 数据库 DDL 文档。
+
+### 0.2 不可变约束（编码红线）
+
+1. **不新增业务**：所有逻辑可溯源至 SRS 的 FR/DF/OP/ERR 编号。
+2. **DDL 固定 / 人员主体**：管理端复用表（`T_USER` 等 14 张）以 `mgt/mgt-ddl.sql` 为准，禁改禁加。`T_USER` 与数字身份认证平台登录用户 1:1，仅登录鉴权，`T_USER.ID` **不作业务考生id/申请人id**；考生业务主体独立建 `T_PERSON`（业务考生主表：身份基础信息 + 可编辑信息 + 照片/签名/锁定标志/老考生，合并原 `T_PERSON_PROFILE`），`T_PERSON.ID`=业务考生id/申请人id，`T_PERSON.USER_ID → T_USER.ID`（1:1）；业务表统一以 `PERSON_ID` 关联，个人端上下文以 `personId` 定位本人数据。
+3. **管理端隔离**：`registrant-exam-manage` 不涉及。
+4. **仅 GET/POST**：新建业务接口禁用 PUT/DELETE/PATCH。
+5. **端物理隔离**：`personal.**`（`/personal`）与 `admin.**`（`/admin`）同名业务拆两套 Controller。
+6. **联动禁缓存**：主管端配置 → 个人端渲染数据全部实时查库（DF-02）。
+7. **已编排对外显示「报名成功」**：`ARRANGED` 在考生端展示为「报名成功」。
+
+### 0.3 工程约定速查（编码直接复用，已核对现有代码）
+
+| 能力 | 全限定名 / 约定 |
+|------|----------------|
+| 统一返回 | `com.sunnada.gaia.commons.response.Result<T>` / `ResultFactory.success(data)` / `ResultFactory.create(code,msg,data)`（成功 `code=1`、失败 `code=0`） |
+| 业务异常 | `com.sunnada.registrant.exam.main.common.exception.BusinessException(int code, String msg)` |
+| 全局异常 | `com.sunnada.registrant.exam.exception.GlobalExceptionHandle`（`@RestControllerAdvice`，复用） |
+| 分页入参/出参 | `common.page.PageParam`（pageNum/pageSize） / `PageResult<T>`（list/total） / `PageUtil` |
+| 水平越权 | `common.levelpower.anno.@CheckLevelOwner` + `ResourceType` 枚举（个人端强制本人范围） |
+| 字典缓存 | `common.dict.cache.DictLocalCache` / `DictRedisCache`（两级，配置类数据不走缓存） |
+| 文件服务 | `common.fs.service.FileService`（GridFS 上传/下载/删除，返回 fileId） |
+| 主键 | `common.util.IdGeneratorUtil.uuid()`（应用层 UUID，规避双库序列差异） |
+| 登录上下文 | `common.util.HttpContextUtil` + `LoginInfo`（getUserId=登录账号id / getPersonId=业务考生id(T_PERSON.ID) / getIdCard / 端别） |
+| 防重提交 | `common.anno.@RepeatSubmit`（本阶段新增，见 0.7） |
+| 操作日志 | `common.anno.@OperationLog` + AOP（本阶段新增，FR-LOG-01） |
+| Graylog 日志 | `logback-custom.xml` GELF_UDP/ASYNC_GELF + `application.yml` `graylog.*`（**已接入**，见 0.7.1） |
+| Knife4j 注解 | `@Api(tags)` / `@ApiOperation(value, httpMethod)` / `@ApiImplicitParam` |
+
+### 0.4 分层与命名约定
+
+| 层 | 命名 | 职责 | 约束 |
+|----|------|------|------|
+| Controller | `XxxController` | 入参绑定、调用 Service、返回 `Result` | 仅 GET/POST；按端拆分；不写业务逻辑 |
+| Service | `XxxService` | 业务接口 | 接口与实现分离 |
+| ServiceImpl | `XxxServiceImpl` | 实现、事务、联动、状态流转 | 写操作 `@Transactional(rollbackFor=Exception.class)` |
+| Mapper | `XxxMapper extends BaseMapper<PO>` | 数据访问 | 单表用 MP；复杂查询走 XML |
+| PO | `XxxPO` | 表映射 | 对齐 db-design，禁止新增字段 |
+| DTO | `XxxSaveDTO` / `XxxQueryDTO` | 入参 | JSR-303 校验注解 |
+| VO | `XxxVO` | 出参 | 脱敏在 VO 装配层 |
+
+### 0.5 统一错误码枚举（ErrorCodeEnum，对齐 SRS 8.3）
+
+> 本阶段在 `common.exception` 新增 `ErrorCodeEnum`，作为 `BusinessException` 的 code 取值来源。分段：`1xxxx` 通用/参数/权限、`2xxxx` 认证、`3xxxx` 项目配置、`4xxxx` 报名缴费、`5xxxx` 信息修改、`6xxxx` 成绩复核、`7xxxx` 考后核查与证书、`8xxxx` 系统、`9xxxx` 第三方/系统异常。
+
+```java
+package com.sunnada.registrant.exam.main.common.exception;
+
+import lombok.Getter;
+
+@Getter
+public enum ErrorCodeEnum {
+
+    // ===== 1xxxx 通用 / 参数 / 权限 =====
+    PARAM_MISSING(10001, "参数缺失"),
+    PARAM_FORMAT_ERROR(10002, "参数格式错误"),
+    ENUM_ILLEGAL(10003, "枚举值非法"),
+    NOT_LOGIN(10401, "未登录或会话已失效"),
+    NO_PERMISSION(10403, "无权限或越权访问"),
+
+    // ===== 2xxxx 认证 =====
+    AUTH_FAILED(20001, "身份认证失败"),
+    IDCARD_NOT_MATCH(20002, "身份证号未匹配，拒绝登录"),
+
+    // ===== 3xxxx 项目与配置 =====
+    PROJECT_STATUS_NOT_ALLOW(30001, "当前项目状态不允许该操作"),
+    CONFIG_LOCKED(30002, "项目已发布，不允许修改此配置；如需调整请复制项目后在新项目中修改"),
+    RESOURCE_DUPLICATE(30003, "资源唯一性冲突"),
+    DELETE_RESTRICTED(30004, "存在引用，删除受限"),
+    ATTACHMENT_EXCEED(30005, "最多只能上传 5 个附件"),
+    PUBLISH_INTEGRITY_FAIL(30006, "发布完整性校验失败"),
+    SUBJECT_TIME_ILLEGAL(30007, "考试开始时间必须早于考试结束时间"),
+    MAJOR_NAME_DUPLICATE(30008, "同一级别下报考专业名称不能重复"),
+
+    // ===== 4xxxx 报名与缴费 =====
+    REG_QUALIFY_FAIL(40001, "报考资格不符"),
+    REG_PRECONDITION_FAIL(40002, "报名前置条件未满足"),
+    FILE_CHECK_FAIL(40003, "文件格式或大小校验失败"),
+    PAY_FAILED(40004, "缴费失败，请稍后重试"),
+    ADMIT_NOT_GENERATED(40005, "准考证信息暂未生成，请稍后再试"),
+    REG_DUPLICATE_INTERCEPT(40006, "重复报名拦截"),
+
+    // ===== 5xxxx 信息修改 =====
+    MODIFY_NOT_ALLOW(50001, "当前不可申请信息修改"),
+    AUDIT_CONCLUSION_MISSING(50002, "请选择审核结论"),
+    SCORE_PUBLISHED_LOCK(50003, "该考生成绩已出，基本信息不可再修改"),
+
+    // ===== 6xxxx 成绩与复核 =====
+    SCORE_NO_DATA(60001, "无成绩数据"),
+    REVIEW_NOT_ALLOW(60002, "当前不在复核申请时间范围内，无法提交申请"),
+    PASS_LINE_OUT_RANGE(60003, "合格线须在 0～150 之间"),
+    SCORE_NOT_ALL_ENTERED(60004, "存在未录入成绩，不允许发布"),
+    REVIEW_RESULT_MISSING(60005, "请选择核查结果"),
+
+    // ===== 7xxxx 考后核查与证书 =====
+    CHECK_RESULT_MISSING(70001, "请选择核查结果"),
+    CHECK_FLOW_ILLEGAL(70002, "核查流程配置非法"),
+    MAIL_DATE_ILLEGAL(70003, "结束时间须晚于开始时间"),
+    REGION_RETURN_RESTRICTED(70004, "该地区已生成办件且存在审核记录，不允许退回待启动"),
+
+    // ===== 8xxxx 系统管理 =====
+    DICT_INDICATOR_FAIL(80001, "字典/指标校验失败"),
+    MERCHANT_DUPLICATE(80002, "同一项目类型不能重复绑定"),
+    CERT_RULE_ILLEGAL(80003, "证书规则非法"),
+    NOTICE_DELETE_RESTRICTED(80004, "当前通知公告已到达发布时间，不允许删除"),
+    NOTICE_PUBLISH_TIME_ILLEGAL(80005, "发布时间须为未来时间"),
+
+    // ===== 9xxxx 第三方 / 系统异常 =====
+    THIRD_PARTY_ERROR(90001, "第三方接口异常，请稍后重试"),
+    SYSTEM_ERROR(90002, "系统异常，请稍后再试");
+
+    private final int code;
+    private final String message;
+
+    ErrorCodeEnum(int code, String message) {
+        this.code = code;
+        this.message = message;
+    }
+}
+```
+
+> 用法：`throw new BusinessException(ErrorCodeEnum.PROJECT_STATUS_NOT_ALLOW.getCode(), "仅定制中状态的考试项目允许发布");`，由 `GlobalExceptionHandle` 统一转 `Result`。`message` 可用枚举默认文案或按场景覆写为前端原文提示。
+
+### 0.6 全量状态枚举（入库存 code）
+
+> 所有枚举置于 `common.enums`（或对应业务包 `enums`），入库存英文 code，出参由 VO 转中文展示文案。
+
+```java
+// 0.6.1 考试项目状态（DR-EXAM-PROJECT.STATUS）
+public enum ExamProjectStatusEnum {
+    CUSTOMIZING("定制中"), PUBLISHED("已发布"), REG_FINISHED("报名结束"),
+    POST_CHECKING("考后核查中"), CHECK_FINISHED("核查完成"), CLOSED("已关闭");
+    public final String label; ExamProjectStatusEnum(String l){this.label=l;}
+}
+
+// 0.6.2 报名进度（考生可见，SM-01）：仅三态，SUCCESS 为终态；存 T_REG.PROGRESS
+public enum RegProgressEnum {
+    WAIT_FILL("待填写"), WAIT_PAY("待缴费"), SUCCESS("报名成功");
+    public final String label; RegProgressEnum(String l){this.label=l;}
+}
+
+// 0.6.2b 报名进度（主管端考务视角，SM-01c）：ARRANGED「已编排」为派生态，不新增列
+//   口径：T_REG.PROGRESS=SUCCESS 且 T_REG.ADMIT_TICKET='1'（准考证已编排/发布）→ 考务视角展示「已编排」；
+//        考生端 PROGRESS 恒为 SUCCESS、对外文案恒为「报名成功」；ARRANGED 后禁止基本信息/材料业绩修改、替换专业
+public enum AdminRegProgressEnum {
+    SUCCESS("报名成功"), ARRANGED("已编排");
+    public final String label; AdminRegProgressEnum(String l){this.label=l;}
+}
+
+// 0.6.2c 报名状态（是否形成有效报名，SM-01b，派生自 PROGRESS，不入库独立列）
+//   待填写/待缴费=未报名；支付成功(PROGRESS=SUCCESS)=已报名
+public enum RegStatusEnum {
+    UNREGISTERED("未报名"), REGISTERED("已报名");
+    public final String label; RegStatusEnum(String l){this.label=l;}
+}
+
+// 0.6.3 缴费订单状态（T_PAY_ORDER.ORDER_STATUS）
+public enum PayOrderStatusEnum {
+    UNPAID("未支付"), PAID("已缴费"), DUPLICATE("重复缴费"), CLOSED("已关闭");
+    public final String label; PayOrderStatusEnum(String l){this.label=l;}
+}
+
+// 0.6.4 信息修改申请状态（T_INFO_MODIFY_APPLY.STATUS / 字段明细 CONCLUSION）
+public enum InfoModifyStatusEnum {
+    UNAUDITED("未审核"), PASS("审核通过"), REJECT("审核不通过"), NO_NEED("无需审核");
+    public final String label; InfoModifyStatusEnum(String l){this.label=l;}
+}
+
+// 0.6.5 成绩发布状态（T_SCORE.PUBLISH_STATUS）
+public enum ScorePublishStatusEnum {
+    UNPUBLISHED("未发布"), PUBLISHED("已发布"), CANCELLED("已取消");
+    public final String label; ScorePublishStatusEnum(String l){this.label=l;}
+}
+
+// 0.6.6 复核状态 / 复核结论（T_SCORE_REVIEW）
+public enum ReviewStatusEnum { PENDING("未处理"), PROCESSED("已处理");
+    public final String label; ReviewStatusEnum(String l){this.label=l;} }
+public enum ReviewConclusionEnum { SCORE_CORRECT("成绩无误"), SCORE_WRONG("成绩有误");
+    public final String label; ReviewConclusionEnum(String l){this.label=l;} }
+
+// 0.6.7 考后核查环节 / 审核结果（T_CHECK_STEP_FLOW.STEP_CODE / T_CHECK_RECORD）
+public enum CheckStepEnum {
+    JS_AUDIT("建设局审核"), RS_AUDIT("人社局审核"),
+    COMMITTEE_REVIEW("资格审查委员会复审"), ONSITE_CHECK("现场核查");
+    public final String label; CheckStepEnum(String l){this.label=l;}
+}
+public enum CheckResultEnum { PASS("通过"), REJECT("不通过"), RETURN("退回补正");
+    public final String label; CheckResultEnum(String l){this.label=l;} }
+public enum CheckStatusEnum {
+    WAIT_JS("待建设局审核"), WAIT_RS("待人社局审核"), WAIT_COMMITTEE("待委员会复审"),
+    WAIT_ONSITE("待现场核查"), PASSED("资格核查通过"), FAILED("核查不通过");
+    public final String label; CheckStatusEnum(String l){this.label=l;}
+}
+
+// 0.6.8 准考证发布 / 证书 / 邮寄 / 电子证照
+public enum AdmitPublishStatusEnum { UNPUBLISHED("未发布"), PUBLISHED("已发布");
+    public final String label; AdmitPublishStatusEnum(String l){this.label=l;} }
+public enum CertStatusEnum { CAN_APPLY("可申请"), APPLIED("已申请"), CANNOT_APPLY("不可申请");
+    public final String label; CertStatusEnum(String l){this.label=l;} }
+public enum EcertPushStatusEnum {
+    UNPUSHED("未推送"), PUSHED("推送成功"), PUSH_FAILED("推送失败"), STOCK_PENDING("存量待推送");
+    public final String label; EcertPushStatusEnum(String l){this.label=l;}
+}
+public enum EcertCertStatusEnum { VALID("有效"), CANCELLED("注销");
+    public final String label; EcertCertStatusEnum(String l){this.label=l;} }
+
+// 0.6.9 其他
+public enum FileTypeEnum { NOTICE("须知"), COMMITMENT("承诺书");
+    public final String label; FileTypeEnum(String l){this.label=l;} }
+public enum LevelTypeEnum { FULL("考全科"), EXEMPT_ONE("免一科"), EXEMPT_TWO("免两科"), ADDITIONAL("增项");
+    public final String label; LevelTypeEnum(String l){this.label=l;} }
+public enum CandidateTypeEnum { NEW("新考生"), OLD("老考生");
+    public final String label; CandidateTypeEnum(String l){this.label=l;} }
+public enum ViolationTypeEnum { CHEAT("考试作弊"), FAKE_CERT("持假证考试"), PROXY("代考"), FAKE_EDU("虚假学历");
+    public final String label; ViolationTypeEnum(String l){this.label=l;} }
+public enum ViolationStatusEnum { UNHANDLED("未处理"), HANDLED("已处理");
+    public final String label; ViolationStatusEnum(String l){this.label=l;} }
+public enum UnlockScopeEnum { PHOTO("个人照片"), SIGNATURE("手写签名"), BASE_INFO("基础信息");
+    public final String label; UnlockScopeEnum(String l){this.label=l;} }
+public enum NoticeStatusEnum { DRAFT("草稿"), PUBLISHED("已发布"), SCHEDULED("定时待发布");
+    public final String label; NoticeStatusEnum(String l){this.label=l;} }
+```
+
+### 0.7 防重提交与操作日志注解（本阶段新增）
+
+```java
+// 防重提交：仅 4 个写接口强制（报名提交/缴费/信息修改申请/成绩复核申请）
+@Target(ElementType.METHOD) @Retention(RetentionPolicy.RUNTIME)
+public @interface RepeatSubmit {
+    // 业务幂等键 SpEL，默认 用户+URI+关键参数
+    String key() default "";
+    // 占位 TTL（秒）
+    int ttl() default 10;
+    String message() default "请勿重复提交";
+}
+```
+
+- 切面逻辑：解析 `key` → Redis `SETNX(prefix+key, 1, ttl)`；失败抛 `BusinessException(10001, message)`；业务完成（或事务提交）后删除占位。
+- `@OperationLog(module, type)`：AOP 记录操作人/模块/类型/对象，落 `T_BIZ_OPERATION_LOG` 并经 MDC traceId 推 Graylog（FR-LOG-01；Graylog GELF 已接入，见 0.7.1）。`T_OPERATION_LOG` 保留给 `registrant-exam-manage` 管理端日志。
+
+#### 0.7.1 Graylog 日志接入（已落地，对齐概要 1.3 / 2.3）
+
+> **状态：已完成**。不改业务代码路径，仅日志配置与启动类主机标识注入。
+
+| 项 | 路径 / 类 | 说明 |
+|----|-----------|------|
+| Maven | 父 `pom.xml` `<logback-gelf.version>3.0.0</logback-gelf.version>`；`registrant-exam/pom.xml` 依赖 | JDK 8 锁定 3.0.0，禁升 4.x |
+| 配置入口 | `application.yml` → `logging.config: classpath:logback-custom.xml` | |
+| Graylog 参数 | `application.yml` → `graylog.enabled/host/port/protocol/environment` | 默认 `192.168.171.44:12201` UDP；`enabled=false` 关闭 GELF |
+| Appender | `logback-custom.xml` | `GELF_UDP`（`GelfUdpAppender` + `GelfEncoder`，`includeMdcData=true`）→ `ASYNC_GELF` → root |
+| 静态字段 | 同上 `staticField` | `app_name` / `env` / `host_name` / `host_ip`（Graylog 侧 `_app_name` 等可检索） |
+| 主机标识 | `RegistrantExamApplication.initHostIdentity()` | Logback 初始化前写入 `HOST_NAME`/`HOST_IP`，作 GELF `originHost` |
+| 降级 | root 同时挂载 CONSOLE + ASYNC_FILE_* + ASYNC_GELF | UDP 无 ack；Graylog 不可达不阻塞业务 |
+| 协议切换 | `logback-custom.xml` 注释块 `GELF_TCP` | TCP Input 时启用并改 `graylog.protocol=TCP` |
+
+**MDC 约定（与过滤器/AOP 配合）**：请求进入时注入 `traceId`（及 `userId`/`personId`/端别/ip/uri），经 `includeMdcData=true` 进入 GELF，Graylog 按 `_traceId` 串联全链路。操作日志 `@OperationLog` 切面写入的业务日志同走 GELF 流。
+
+**运维验证**：启动应用后在 Graylog Web 按 `_app_name` / `_env` / `host` 筛选，应可见 INFO 及以上级别日志；关闭 `graylog.enabled` 后仅本地文件输出。
+
+### 0.8 双库 SQL 约定（Oracle 12c / 达梦 DM8 通用）
+
+1. 分页统一由 MyBatis-Plus 分页插件按 `DbType` 生成，**禁止手写 `ROWNUM`**。
+2. 主键应用层 `IdGeneratorUtil.uuid()`，**禁止序列**。
+3. 通用函数：空值 `NVL(a,b)`、字符串拼接 `a || b`、当前时间 `SYSDATE`、富文本 `CLOB`。
+4. 布尔统一 `CHAR(1)`，取值 `'1'`/`'0'`。
+5. 模糊查询参数化占位（`#{kw}` + `CONCAT`/`||`），防注入。
+6. 库差异语法用 `databaseId` 或 XML 内 `<if test="_databaseId=='dm'">` 分支；上线前达梦环境回归全部 Mapper XML。
+
+### 0.9 字段校验通则（双重校验 + 脱敏）
+
+- **双重校验**：前端做基础校验（必填、格式、长度提示），后端**强制兜底**：DTO 上 JSR-303 注解 + ServiceImpl 内业务规则校验；任一不过即 `throw new BusinessException(对应错误码, 原文提示)`。
+- **脱敏规则**（列表/详情出参 VO 统一处理）：
+  - 证件号码：保留前 6 后 4，中间 `****`（如 `350101********1234`）。
+  - 手机号码：保留前 3 后 4（如 `138****8888`）。
+- **文件校验**（后端兜底，前端同步）：照片 `JPG ≤5MB`；签名 `JPG/PNG ≤5MB`；材料按配置 `格式/份数(1~20)/单文件(1~50MB)`；考试文件/公告附件 `≤5 个、单个 ≤10MB`；准考证/成绩导入仅 `xlsx/xls`。
+- **数值区间**：成绩/合格线/复核成绩 `0~150`；证书规则通过科目数 `1~10`；状态变更原因 `≤100 字`；复核理由 `≤2000 字`。
+
+### 0.10 全局展示规则落地（对齐 SRS 第 3 章 GR / 概要 5.7）
+
+> 三类横切规则在所有列表/详情接口统一生效，编码时由公共组件兜底，禁止各业务包各自实现。
+
+| 规则 | SRS | 落地方式 | 编码约定 |
+|------|-----|----------|----------|
+| 数据脱敏 | GR-01 | VO 装配层统一脱敏（证件号前 6 后 4、手机号前 3 后 4），导出/打印场景按需还原 | `DesensitizeUtil.idCard()/mobile()`；VO 字段加 `@Desensitize` 标注 |
+| 按单位数据过滤 | GR-02 | 主管端查询自动注入「当前登录人所属机构/地区」范围条件；个人端强制本人范围 | Mapper 查询统一拼 `DATA_SCOPE` 条件（`@CheckLevelOwner` + 机构 SQL 注入），禁止前端透传范围 |
+| 排序通则 | GR-03 | 列表默认排序在 Service 层固定，不依赖前端传参；分页由 MP 插件按 `DbType` 生成 | 如考试项目「状态优先(定制中最前)→创建时间降序→发布时间降序」（FR-EP-01）；缴费「未支付→重复→已缴」（FR-STAT-PAY-01） |
+
+- **联动禁缓存（DF-02）**：主管端配置 → 个人端渲染数据全部实时查库，配置类数据不走 `DictLocalCache/DictRedisCache`。
+
+---
+
+# 第一篇　个人端（`com.sunnada.registrant.exam.main.personal`，路由前缀 `/personal`）
+
+> 个人端全部数据操作强制限定「当前登录人本人」范围（`@CheckLevelOwner`，SRS 6.1 操作权限）；身份字段只读来源数字身份认证平台（DF-01）。
+
+## 1. personal.home —— 报名入口（FR-PH-01~06）
+
+### 1.1 功能逻辑与执行步骤
+
+| 子功能 | SRS | 执行步骤（入参校验 → 前置拦截 → 库/三方调用 → 状态变更 → 结果封装） | 禁止操作 / 拦截边界 |
+|--------|-----|------|------|
+| 我的报名记录 | FR-PH-01 | ①取登录 personId(T_PERSON.ID) ②查 `T_REG`（按 `PERSON_ID` 仅本人 + 当前年度 + 项目 `CANDIDATE_VISIBLE='1'`）③联查项目状态、`hasModifyConfig`、`admitTicket` 标志 ④考生端 `PROGRESS=SUCCESS` 对外文案恒为「报名成功」（已编排为考务派生态，考生不可见） ⑤封装列表 VO | 不返回他人记录；不返回 `CANDIDATE_VISIBLE='0'` 项目 |
+| 当前可报名 | FR-PH-02 | ①查 `T_EXAM_PROJECT`（`STATUS='PUBLISHED'` + 在报名开放期 `REG_BEGIN_TIME<=now<=REG_END_TIME`） ②排除本人已报记录 ③封装可报名 VO | 非已发布/非开放期不返回 |
+| 开始报考资格校验 | FR-PH-03 | ①入参 projectId ②查项目增项相关字段 ③校验链（见 1.4） ④通过返回 regId（无则建草稿）/不通过抛 40001 | 见 1.4 四类增项拦截 |
+| 信息修改申请提交 | FR-PH-04 | 见第 11 章联动（个人端入口在此，受理在 admin.infomodify） | 仅 `SUCCESS/ARRANGED` 且 `hasModifyConfig=true` |
+| 信息修改历史/详情 | FR-PH-05 | 查 `T_INFO_MODIFY_APPLY`+`T_INFO_MODIFY_FIELD`（本人） | 仅本人 |
+| 准考证预览/下载 | FR-PH-06 | ①校验 `admitTicket=true`（已发布且在打印时间内） ②查 `T_ADMIT_TICKET` ③无数据抛 40005 ④封装预览 VO | 不在打印期不提供入口 |
+
+### 1.2 关键方法 —— Controller（仅 GET/POST，本人范围）
+
+```java
+@RestController
+@Api(tags = "个人端-报名入口")
+@RequestMapping("/personal/home")
+public class PersonalHomeController {
+
+    @Autowired private PersonalHomeService homeService;
+
+    @GetMapping("/reg-records")
+    @ApiOperation(value = "我的报名记录", httpMethod = "GET")
+    public Result<List<RegRecordVO>> regRecords() {
+        return ResultFactory.success(homeService.listMyRegRecords());
+    }
+
+    @GetMapping("/available-projects")
+    @ApiOperation(value = "当前可报名项目", httpMethod = "GET")
+    public Result<List<AvailableProjectVO>> availableProjects() {
+        return ResultFactory.success(homeService.listAvailableProjects());
+    }
+
+    @PostMapping("/start-apply")
+    @ApiOperation(value = "开始报考资格校验", httpMethod = "POST")
+    public Result<String> startApply(@RequestBody @Valid StartApplyDTO dto) {
+        return ResultFactory.success(homeService.startApply(dto)); // 返回 regId
+    }
+
+    @GetMapping("/admit-ticket/preview")
+    @ApiOperation(value = "准考证预览", httpMethod = "GET")
+    public Result<AdmitTicketVO> admitPreview(@RequestParam String projectId) {
+        return ResultFactory.success(homeService.previewAdmitTicket(projectId));
+    }
+}
+```
+
+### 1.3 字段校验 —— 核心 DTO/VO/PO
+
+| 对象 | 字段 | 类型 | 必填 | 约束 / 脱敏 |
+|------|------|------|:--:|------|
+| StartApplyDTO | projectId | String | 是 | `@NotBlank` 36 位 UUID |
+| RegRecordVO | progressDisplay | String | — | `ARRANGED` 映射「报名成功」 |
+| RegRecordVO | hasModifyConfig | Boolean | — | 控「信息修改申请」按钮 |
+| RegRecordVO | admitTicket | Boolean | — | 控「下载准考证」按钮 |
+| RegRecordVO | idCard | String | — | 脱敏 |
+| AvailableProjectVO | regBeginTime/regEndTime | Date | — | 开放期展示 |
+| AdmitTicketVO | subjectInfo/examSite/seatNo | String | — | 来源 `T_ADMIT_TICKET` |
+
+### 1.4 业务拦截 —— 开始报考资格校验（FR-PH-03）
+
+后端兜底校验链，任一不过抛 `BusinessException(40001, 原文)`：
+
+| 条件 | 原文提示 |
+|------|----------|
+| 持证报考但项目 `ALLOW_CERTIFIED='0'` | 当前考试项目未开启"允许已获取资格证书者报名"，暂不支持增项报考。 |
+| 持证报考但项目 `IS_ADDITIONAL='0'` | 当前考试项目未配置为增项项目，已获取资格证书者暂不允许按增项报考。 |
+| 未持有 `REQUIRED_CERT_NAME` 有效证书 | 未查询到您持有的{资格}有效资格证书，暂不符合增项报考条件。 |
+| 已持有 `applyMajor` 专业有效证书 | 您已持有{专业}专业有效资格证书，无需重复报考该专业增项。 |
+
+### 1.5 异常场景
+
+| 场景 | 错误码 | 提示 | 处理策略 |
+|------|:--:|------|------|
+| 未登录访问 | 10401 | 未登录或会话已失效 | 跳登录页 |
+| 越权查他人记录 | 10403 | 无权限 | 拒绝（`@CheckLevelOwner`） |
+| 增项资格不符 | 40001 | 见 1.4 | 拦截，不建草稿 |
+| 准考证未生成 | 40005 | 准考证信息暂未生成，请稍后再试 | 提示态 |
+
+---
+
+## 2. personal.registration —— 报名详情流程（FR-REG-01~08）★核心
+
+固定步骤：查看报考简章(0) → 考生承诺(1) → 填写报考信息(2) → 上传证明材料(3) → 信息确认(4) → 缴费(5) → 报名成功。
+
+### 2.1 步骤功能与拦截边界
+
+| 步骤 | SRS | 处理逻辑 | 前置拦截（后端兜底） |
+|------|-----|----------|----------|
+| 报考简章 | FR-REG-01 | 读 `T_EXAM_FILE`（`FILE_TYPE='NOTICE'`）正文/附件 | 未勾「已阅读须知」→ `T_REG.NOTICE_READ='0'`，不允许进下一步 |
+| 考生承诺 | FR-REG-02 | 读 `FILE_TYPE='COMMITMENT'`；读本人 `T_PERSON.SIGNATURE_FILE_ID` | 未勾承诺或无签名 → 40002，引导「我的手写签名」 |
+| 填写报考信息 | FR-REG-03/04 | 按 `T_PROJECT_INDICATOR` 渲染字段；身份字段只读；专业验证 | 未通过专业验证（`MAJOR_VERIFIED='0'`）→ 不允许保存 |
+| 级别专业科目联动 | FR-REG-05 | 见概要 4.3（实时查库，必选默认勾选 fixed） | 必选科目不可取消 |
+| 上传证明材料 | FR-REG-06 | 非考全科按报考条件加载 `T_PROOF_MATERIAL`；校验格式/份数/大小 | 必传缺失/格式越界 → 40003 |
+| 信息确认 | FR-REG-07 | 回显核对，勾选确认 | 未勾确认 → 不允许提交 |
+| 缴费 | FR-REG-08 | 生成非税订单 → 跳转支付 → 回调置「报名成功」 | 见 2.4 缴费原子步骤 |
+
+### 2.2 核心场景①：报名提交（OP-REG-01，待填写 → 待缴费）原子步骤
+
+> 触发：信息确认步骤勾选「确认信息无误」后「确认无误，去缴费」。接口 `POST /personal/registration/submit`，**强制 `@RepeatSubmit`**。
+
+| 原子步骤 | 动作 | SRS 溯源 | 失败错误码 |
+|:--:|------|------|:--:|
+| S1 入参校验 | regId 非空、归属本人 | FR-REG-07 / 5.1 | 10001 / 10403 |
+| S2 防重占位 | Redis SETNX(personId+regId) | 概要 5.6 | 10001(重复提交) |
+| S3 前置拦截 | 校验 NOTICE_READ='1' 且 COMMITMENT_SIGNED='1' 且签名存在 且 MAJOR_VERIFIED='1' | FR-REG-01/02/04 | 40002 |
+| S4 必填/必传校验 | 按指标必填项 + 必传材料兜底校验 | FR-REG-03/06 | 10001 / 40003 |
+| S5 金额重算 | 按勾选科目 `T_SUBJECT.FEE` 后端汇总，写 `T_REG.TOTAL_FEE` | FR-REG-05 | — |
+| S6 事务写库 | 同事务保存 `T_REG`(草稿信息) + `T_REG_SUBJECT` + `T_REG_MATERIAL` | OP-REG-01 | 回滚 |
+| S7 状态变更 | `T_REG.PROGRESS`：`WAIT_FILL → WAIT_PAY` | DF-03 | — |
+| S8 结果封装 | 返回 regId + 待缴费金额 | — | — |
+
+> 禁止操作：`SUCCESS/ARRANGED` 记录不允许再次提交覆盖；越权提交他人 regId 拦截。
+
+### 2.3 报名提交流程图（Mermaid，区分参数/业务/三方分支）
+
+```mermaid
+flowchart TD
+    A[POST /personal/registration/submit] --> B{入参校验 regId/本人}
+    B -- 缺失/非法 --> E1[10001 参数缺失 / 字段级红字]
+    B -- 越权 --> E2[10403 无权限 / toast]
+    B -- 通过 --> C{防重占位 @RepeatSubmit}
+    C -- 重复 --> E3[10001 请勿重复提交 / toast]
+    C -- 通过 --> D{前置拦截: 须知已读+承诺已签+有签名+专业已验证}
+    D -- 不满足 --> E4[40002 报名前置未满足 / 按钮禁用+提示]
+    D -- 通过 --> F{必填字段+必传材料校验}
+    F -- 不通过 --> E5[10001/40003 / 字段级红字]
+    F -- 通过 --> G[后端重算缴费金额]
+    G --> H[(事务: 写 T_REG+T_REG_SUBJECT+T_REG_MATERIAL)]
+    H -- DB异常 --> E6[90002 系统异常 / 回滚+toast]
+    H -- 成功 --> I[PROGRESS: WAIT_FILL -> WAIT_PAY]
+    I --> J[返回 regId + 待缴费金额]
+```
+
+### 2.4 核心场景②：缴费下单与状态流转（OP-REG-02，待缴费 → 报名成功）原子步骤
+
+> 接口 `POST /personal/registration/pay`（下单+跳转），支付结果由支付平台**异步回调** `POST /personal/registration/pay/callback`。下单接口**强制 `@RepeatSubmit` + 订单维度幂等**。
+
+| 原子步骤 | 动作 | SRS 溯源 | 失败错误码 |
+|:--:|------|------|:--:|
+| P1 入参校验 | regId 非空、归属本人、进度=`WAIT_PAY` | FR-REG-08 | 10001 / 10403 / 30001 |
+| P2 防重+幂等 | 防重占位 + 查 `T_PAY_ORDER` 是否已有 `UNPAID` 订单（有则复用，不重复下单） | 概要 5.6 | 10001 |
+| P3 金额重算 | 按 `T_REG_SUBJECT.FEE` 汇总，与 `T_REG.TOTAL_FEE` 比对防篡改 | FR-REG-08 | 40004 |
+| P4 商户绑定 | 取项目 `MERCHANT_ID`（项目类型↔商户，DF-10） | 11.12 | — |
+| P5 下单 | 生成 `T_PAY_ORDER`（`ORDER_STATUS='UNPAID'`），调非税支付平台下单 | FR-REG-08 | 90001 |
+| P6 跳转支付 | 返回支付跳转参数（前端「正在跳转至支付页面...」） | — | — |
+| P7 异步回调 | 校验签名 → 幂等更新 `ORDER_STATUS: UNPAID→PAID`，回写 `PAY_TIME/NON_TAX_BILL_NO` | DF-03 | — |
+| P8 状态变更 | 同事务 `T_REG.PROGRESS: WAIT_PAY→SUCCESS` | OP-REG-02 | — |
+
+> 禁止操作：`SUCCESS→WAIT_PAY` 回滚不允许；重复回调按订单号幂等忽略；金额不匹配拒绝下单（40004）。
+
+### 2.5 缴费状态流转图（Mermaid）
+
+```mermaid
+stateDiagram-v2
+    [*] --> WAIT_PAY: 报名提交成功(OP-REG-01)
+    WAIT_PAY --> UNPAID_ORDER: 下单成功(P5)
+    UNPAID_ORDER --> PAID: 支付平台回调成功(P7)
+    PAID --> SUCCESS: 同事务置报名成功(P8)
+    UNPAID_ORDER --> WAIT_PAY: 支付失败/超时(记录 FAIL_REASON, 可重发起)
+    SUCCESS --> [*]
+    note right of WAIT_PAY
+        金额后端重算, 不匹配->40004
+        订单维度幂等, 不重复下单
+    end note
+    note right of SUCCESS
+        禁止 SUCCESS->WAIT_PAY 回滚
+    end note
+```
+
+### 2.6 关键方法 —— Service（事务 + 防重 + 联动）
+
+```java
+public interface RegistrationService {
+    SubmitResultVO submit(RegSubmitDTO dto);
+    PayResultVO pay(PayApplyDTO dto);
+    void payCallback(PayCallbackDTO dto);
+}
+
+@Service
+public class RegistrationServiceImpl implements RegistrationService {
+
+    @Autowired private RegMapper regMapper;
+    @Autowired private RegSubjectMapper regSubjectMapper;
+    @Autowired private RegMaterialMapper regMaterialMapper;
+    @Autowired private PayOrderMapper payOrderMapper;
+    @Autowired private ThirdPayClient payClient; // registrant-exam-third
+
+    @Override
+    @RepeatSubmit(key = "#dto.regId", ttl = 10, message = "请勿重复提交报名")
+    @Transactional(rollbackFor = Exception.class)
+    public SubmitResultVO submit(RegSubmitDTO dto) {
+        RegPO reg = regMapper.selectById(dto.getRegId());
+        // S1 归属校验（按业务考生 personId = T_PERSON.ID）
+        if (reg == null || !reg.getPersonId().equals(HttpContextUtil.getPersonId())) {
+            throw new BusinessException(ErrorCodeEnum.NO_PERMISSION.getCode(), "无权限");
+        }
+        // S3 前置拦截
+        if (!"1".equals(reg.getNoticeRead()) || !"1".equals(reg.getCommitmentSigned())
+                || !"1".equals(reg.getMajorVerified())) {
+            throw new BusinessException(ErrorCodeEnum.REG_PRECONDITION_FAIL.getCode(),
+                    "报名前置条件未满足");
+        }
+        // S5 金额后端重算 -> 写 TOTAL_FEE
+        BigDecimal total = regSubjectMapper.sumFeeByRegId(reg.getId());
+        reg.setTotalFee(total);
+        // S7 状态流转 WAIT_FILL/草稿 -> WAIT_PAY
+        reg.setProgress(RegProgressEnum.WAIT_PAY.name());
+        regMapper.updateById(reg);
+        return new SubmitResultVO(reg.getId(), total);
+    }
+
+    @Override
+    @RepeatSubmit(key = "#dto.regId", ttl = 10)
+    @Transactional(rollbackFor = Exception.class)
+    public PayResultVO pay(PayApplyDTO dto) {
+        RegPO reg = regMapper.selectById(dto.getRegId());
+        if (reg == null || !reg.getPersonId().equals(HttpContextUtil.getPersonId())
+                || !RegProgressEnum.WAIT_PAY.name().equals(reg.getProgress())) {
+            throw new BusinessException(ErrorCodeEnum.PROJECT_STATUS_NOT_ALLOW.getCode(),
+                    "当前状态不允许缴费");
+        }
+        // P2 订单幂等：复用未支付订单
+        PayOrderPO order = payOrderMapper.selectUnpaidByRegId(reg.getId());
+        // P3 金额防篡改
+        BigDecimal recomputed = regSubjectMapper.sumFeeByRegId(reg.getId());
+        if (recomputed.compareTo(reg.getTotalFee()) != 0) {
+            throw new BusinessException(ErrorCodeEnum.PAY_FAILED.getCode(), "缴费金额不匹配");
+        }
+        if (order == null) {
+            order = buildOrder(reg, recomputed); // ORDER_STATUS=UNPAID, MERCHANT_ID 取项目
+            payOrderMapper.insert(order);
+        }
+        // P5 调第三方下单（异常 -> 90001）
+        String payUrl = payClient.createOrder(order);
+        return new PayResultVO(order.getOrderNo(), payUrl);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void payCallback(PayCallbackDTO dto) {
+        // P7 验签 + 幂等
+        PayOrderPO order = payOrderMapper.selectByOrderNo(dto.getOrderNo());
+        if (order == null || PayOrderStatusEnum.PAID.name().equals(order.getOrderStatus())) {
+            return; // 幂等忽略
+        }
+        order.setOrderStatus(PayOrderStatusEnum.PAID.name());
+        order.setPayTime(new Date());
+        order.setNonTaxBillNo(dto.getBillNo());
+        payOrderMapper.updateById(order);
+        // P8 报名成功
+        RegPO reg = regMapper.selectById(order.getRegId());
+        reg.setProgress(RegProgressEnum.SUCCESS.name());
+        regMapper.updateById(reg);
+    }
+}
+```
+
+### 2.7 关键方法 —— Mapper（单表 MP + 复杂查询双库 XML）
+
+```java
+public interface RegSubjectMapper extends BaseMapper<RegSubjectPO> {
+    BigDecimal sumFeeByRegId(@Param("regId") String regId);
+}
+```
+
+```xml
+<!-- RegSubjectMapper.xml：按报名记录汇总科目收费（Oracle/达梦通用） -->
+<select id="sumFeeByRegId" resultType="java.math.BigDecimal">
+    SELECT NVL(SUM(FEE), 0)
+    FROM T_REG_SUBJECT
+    WHERE REG_ID = #{regId}
+</select>
+```
+
+### 2.8 字段校验 —— 核心 DTO/VO/PO
+
+| 对象 | 字段 | 类型 | 必填 | 约束 / 脱敏 |
+|------|------|------|:--:|------|
+| RegSubmitDTO | regId | String | 是 | `@NotBlank` |
+| RegSubmitDTO | confirmed | Boolean | 是 | 必须 true（信息确认勾选） |
+| PayApplyDTO | regId | String | 是 | `@NotBlank`，进度须 WAIT_PAY |
+| PayCallbackDTO | orderNo / sign / billNo | String | 是 | 验签必过 |
+| T_REG(PO) | PROGRESS | String | 是 | RegProgressEnum |
+| T_REG(PO) | TOTAL_FEE | BigDecimal | — | 后端重算，禁前端透传决定 |
+| T_REG(PO) | NOTICE_READ/COMMITMENT_SIGNED/MAJOR_VERIFIED | CHAR(1) | — | 前置拦截依据 |
+| T_PAY_ORDER(PO) | ORDER_NO | String | 是 | 唯一；幂等键 |
+| T_PAY_ORDER(PO) | ORDER_STATUS | String | 是 | PayOrderStatusEnum |
+| T_PAY_ORDER(PO) | AMOUNT | BigDecimal | 是 | = 后端重算金额 |
+
+### 2.9 异常场景
+
+| 场景 | 错误码 | 提示 | 处理策略 |
+|------|:--:|------|------|
+| 报考项目已结束/状态不符 | 30001 | 当前状态不允许该操作 | 拦截 |
+| 前置未满足（未读须知/无签名/未验证专业） | 40002 | 报名前置条件未满足 | 按钮禁用 + 提示 |
+| 材料格式/大小越界 | 40003 | 文件格式或大小校验失败 | 字段级提示 |
+| 缴费金额不匹配（篡改） | 40004 | 缴费金额不匹配 | 拒绝下单，记录日志 |
+| 支付平台下单异常 | 90001 | 第三方接口异常，请稍后重试 | 降级提示，可重试 |
+| 重复提交/重复下单 | 10001 | 请勿重复提交 | 防重拦截 |
+
+---
+
+## 3. personal.profile —— 我的资料（FR-PROFILE-01~03）
+
+### 3.1 功能逻辑与执行步骤
+
+| 子功能 | SRS | 执行步骤 | 禁止操作 / 拦截边界 |
+|--------|-----|----------|----------|
+| 我的信息维护 | FR-PROFILE-01 | ①按登录 personId 查 `T_PERSON`(身份只读字段 + 可编辑字段) ②保存校验 ③仅更新可编辑字段 | 姓名/证件类型/证件号/出生日期/手机号只读（DF-01），不入更新；民族为空须补填 |
+| 我的照片 | FR-PROFILE-02 | ①校验 JPG≤5MB ②老考生 `PHOTO_LOCKED='1'` 拦截 ③GridFS 上传得 fileId ④写 `PHOTO_FILE_ID` | 老考生历史照片锁定，未解锁不允许更换 |
+| 我的手写签名 | FR-PROFILE-03 | ①校验 JPG/PNG≤5MB ②`SIGNATURE_LOCKED='1'` 拦截 ③上传 ④写 `SIGNATURE_FILE_ID`（提交后默认锁定） | 老考生签名锁定需解锁 |
+
+### 3.2 字段校验 —— DTO/VO/PO
+
+| 对象 | 字段 | 类型 | 必填 | 约束 / 脱敏 |
+|------|------|------|:--:|------|
+| MyInfoSaveDTO | nation | String | 是 | 为空抛「请补充填写民族信息」 |
+| MyInfoSaveDTO | sex/email/areaCode/address | String | 否 | email 形如 `name@host`（无空格、含 @ 与域名） |
+| MyInfoVO | name/idCard/idType/birthday/mobile | String | — | 只读；idCard/mobile 脱敏 |
+| 照片上传 | file | MultipartFile | 是 | 仅 `image/jpeg`，`≤5MB`，否则 40003 原文「照片格式必须为JPG！」「照片大小不能超过5MB！」 |
+| 签名上传 | file | MultipartFile | 是 | `image/jpeg`或`image/png`，`≤5MB`，否则 40003 |
+| T_PERSON(PO) | PHOTO_LOCKED/SIGNATURE_LOCKED/BASE_INFO_LOCKED | CHAR(1) | — | 锁定标志，解锁见 FR-CA-01（DF-11） |
+
+### 3.3 关键方法 —— Controller
+
+```java
+@RestController
+@Api(tags = "个人端-我的资料")
+@RequestMapping("/personal/profile")
+public class PersonalProfileController {
+
+    @Autowired private PersonalProfileService profileService;
+
+    @GetMapping("/info")
+    @ApiOperation(value = "我的信息", httpMethod = "GET")
+    public Result<MyInfoVO> info() { return ResultFactory.success(profileService.getMyInfo()); }
+
+    @PostMapping("/info/save")
+    @ApiOperation(value = "保存我的信息", httpMethod = "POST")
+    public Result<Void> saveInfo(@RequestBody @Valid MyInfoSaveDTO dto) {
+        profileService.saveMyInfo(dto); return ResultFactory.success();
+    }
+
+    @PostMapping("/photo/upload")
+    @ApiOperation(value = "上传证件照(JPG<=5MB)", httpMethod = "POST")
+    public Result<String> uploadPhoto(@RequestPart("file") MultipartFile file) {
+        return ResultFactory.success(profileService.uploadPhoto(file));
+    }
+
+    @PostMapping("/signature/upload")
+    @ApiOperation(value = "上传手写签名(JPG/PNG<=5MB)", httpMethod = "POST")
+    public Result<String> uploadSignature(@RequestPart("file") MultipartFile file) {
+        return ResultFactory.success(profileService.uploadSignature(file));
+    }
+}
+```
+
+### 3.4 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 民族为空保存 | 10001 | 请补充填写民族信息 | 字段级红字 |
+| 照片非 JPG / 超 5MB | 40003 | 照片格式必须为JPG！/ 照片大小不能超过5MB！ | toast |
+| 签名格式错 / 超 5MB | 40003 | 签名图片格式须为 JPG 或 PNG！/ 图片大小不能超过 5MB！ | toast |
+| 老考生资料已锁定仍上传 | 30001 | 历史资料已锁定，如需更换请联系主管部门解除锁定 | 隐藏上传入口 + 兜底拦截 |
+
+---
+
+## 4. personal.score —— 成绩与复核（FR-SCORE-01~04）★核心（复核申请）
+
+### 4.1 功能逻辑
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 成绩查询 | FR-SCORE-01 | 查本人 `T_SCORE`(`PUBLISH_STATUS='PUBLISHED'`)+`T_SUBJECT_SCORE`；返回 `reviewApplied/reviewWindowOpen/allowReview` 标志 | 未发布不返回；已取消淡化 |
+| 成绩详情 | FR-SCORE-02 | 各科原成绩/复核成绩/合格线/合格状态；已取消返回取消信息 | 已取消隐藏复核操作 |
+| 申请复核 | FR-SCORE-03 | 见 4.2 原子步骤 | 见 4.2 拦截 |
+| 复核详情 | FR-SCORE-04 | 按 `mode=apply/result` 查 `T_SCORE_REVIEW` | 仅本人 |
+
+### 4.2 核心场景③：成绩复核申请（FR-SCORE-03）原子步骤
+
+> 接口 `POST /personal/score/review/apply`，**强制 `@RepeatSubmit`**。
+
+| 原子步骤 | 动作 | SRS | 失败错误码 |
+|:--:|------|------|:--:|
+| R1 入参校验 | scoreId、复核科目集合非空、理由≤2000 字、归属本人 | FR-SCORE-03 | 10001 / 10403 |
+| R2 防重占位 | Redis SETNX(personId+scoreId) | 5.6 | 10001 |
+| R3 窗口校验 | 查 `T_REVIEW_SETTING`：科目 `ALLOW_REVIEW='1'` 且当前在 `REVIEW_BEGIN_TIME~REVIEW_END_TIME` | FR-SR-01 / 9.8 | 60002 |
+| R4 科目校验 | 所选科目均为本人不合格科目（`QUALIFIED='0'`）且未申请过 | FR-SCORE-03 | 60002 |
+| R5 写库 | insert `T_SCORE_REVIEW`(`REVIEW_STATUS='PENDING'`) | OP-SR-01 | 回滚 |
+| R6 结果封装 | 返回申请 id；提示「复核申请提交成功」 | — | — |
+
+> 禁止操作：不在复核期、合格科目、已申请科目一律拦截（60002）；理由超 2000 字拦截（10002）。
+
+### 4.3 复核申请流程图（Mermaid）
+
+```mermaid
+flowchart TD
+    A[POST /personal/score/review/apply] --> B{入参: scoreId/科目/理由<=2000/本人}
+    B -- 缺失 --> E1[10001 / 字段级红字]
+    B -- 理由超长 --> E2[10002 / 字段级红字]
+    B -- 越权 --> E3[10403 / toast]
+    B -- 通过 --> C{防重占位}
+    C -- 重复 --> E4[10001 请勿重复提交]
+    C -- 通过 --> D{复核窗口: ALLOW_REVIEW 且在申请期}
+    D -- 不在期/不允许 --> E5[60002 当前不在复核申请时间范围内, 无法提交申请]
+    D -- 通过 --> F{科目均不合格且未申请过}
+    F -- 否 --> E6[60002 当前无可申请复核的科目]
+    F -- 通过 --> G[(insert T_SCORE_REVIEW: PENDING)]
+    G --> H[复核申请提交成功]
+```
+
+### 4.4 状态机 —— 复核处理状态
+
+| 状态 | code | 触发条件 | 禁止流转 | 异常流转 |
+|------|------|----------|----------|----------|
+| 未处理 | PENDING | 考生提交申请(R5) | — | — |
+| 已处理 | PROCESSED | 主管端登记复核结果(OP-SR-01) | PROCESSED→PENDING 不允许 | 登记失败保持 PENDING + 记录日志 |
+
+### 4.5 关键方法 —— Service
+
+```java
+@Service
+public class PersonalScoreServiceImpl implements PersonalScoreService {
+
+    @Autowired private ScoreReviewMapper reviewMapper;
+    @Autowired private ReviewSettingMapper settingMapper;
+    @Autowired private SubjectScoreMapper subjectScoreMapper;
+
+    @Override
+    @RepeatSubmit(key = "#dto.scoreId", message = "请勿重复提交复核申请")
+    @Transactional(rollbackFor = Exception.class)
+    public String applyReview(ReviewApplyDTO dto) {
+        String personId = HttpContextUtil.getPersonId();
+        // R3 窗口校验（实时查库，无缓存）
+        boolean windowOpen = settingMapper.isReviewWindowOpen(dto.getScoreId(),
+                dto.getSubjectIds(), new Date());
+        if (!windowOpen) {
+            throw new BusinessException(ErrorCodeEnum.REVIEW_NOT_ALLOW.getCode(),
+                    "当前不在复核申请时间范围内，无法提交申请");
+        }
+        // R4 科目均不合格且未申请
+        if (!subjectScoreMapper.allUnqualified(dto.getScoreId(), dto.getSubjectIds())
+                || reviewMapper.existsApplied(dto.getScoreId(), personId)) {
+            throw new BusinessException(ErrorCodeEnum.REVIEW_NOT_ALLOW.getCode(),
+                    "当前无可申请复核的科目");
+        }
+        // R5 写库
+        ScoreReviewPO po = new ScoreReviewPO();
+        po.setId(IdGeneratorUtil.uuid());
+        po.setScoreId(dto.getScoreId());
+        po.setPersonId(personId);
+        po.setSubjectIds(String.join(",", dto.getSubjectIds()));
+        po.setReason(dto.getReason());
+        po.setReviewStatus(ReviewStatusEnum.PENDING.name());
+        reviewMapper.insert(po);
+        return po.getId();
+    }
+}
+```
+
+### 4.6 字段校验
+
+| 对象 | 字段 | 类型 | 必填 | 约束 |
+|------|------|------|:--:|------|
+| ReviewApplyDTO | scoreId | String | 是 | `@NotBlank` |
+| ReviewApplyDTO | subjectIds | List String | 是 | `@NotEmpty`，均须不合格科目 |
+| ReviewApplyDTO | reason | String | 是 | `@NotBlank @Length(max=2000)` |
+| ScoreQueryVO | publishStatus | String | — | 已取消淡化展示 |
+| T_SUBJECT_SCORE(PO) | ORIGIN_SCORE/REVIEW_SCORE/PASS_LINE | NUMBER(5,1) | — | 0~150 |
+| T_SCORE_REVIEW(PO) | REVIEW_STATUS | String | 是 | ReviewStatusEnum |
+
+### 4.7 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 无成绩/未发布 | 60001 | 无成绩数据 | 空态 |
+| 不在复核期/不允许复核 | 60002 | 当前不在复核申请时间范围内，无法提交申请 | toast |
+| 无可复核科目/已申请 | 60002 | 当前无可申请复核的科目 | toast |
+| 理由超 2000 字 | 10002 | 复核理由不能超过2000字 | 字段级 |
+
+---
+
+## 5. personal.cert —— 纸质证书邮寄（FR-CERT-01~02）
+
+### 5.1 功能逻辑
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 邮寄资格查询 | FR-CERT-01 | 查本人 `T_CERT_DATA`，过滤 `CANNOT_APPLY`；返回可申请邮寄日期闭区间 | 不返回不可申请 |
+| 邮寄信息提交 | FR-CERT-02 | 校验 `STATUS='CAN_APPLY'` 且当前在闭区间内 → 写 `T_CERT_MAIL` → `STATUS→APPLIED` | 超期/状态非可申请拦截 |
+
+### 5.2 字段校验
+
+| 对象 | 字段 | 类型 | 必填 | 约束 / 脱敏 |
+|------|------|------|:--:|------|
+| MailApplyDTO | certDataId | String | 是 | `@NotBlank` |
+| MailApplyDTO | receiver/phone/address | String | 是 | 否则「请填写收件人、联系电话和收件地址」 |
+| CertMailVO | idCard | String | — | 脱敏 |
+| T_CERT_DATA(PO) | APPLY_BEGIN_TIME/APPLY_END_TIME | Date | — | 闭区间精确到秒，与主管端口径一致（DF-09） |
+| T_CERT_DATA(PO) | STATUS | String | — | CertStatusEnum |
+
+### 5.3 关键方法 —— Controller
+
+```java
+@RestController
+@Api(tags = "个人端-纸质证书邮寄")
+@RequestMapping("/personal/paper-cert-mail")
+public class PaperCertMailController {
+
+    @Autowired private PaperCertMailService mailService;
+
+    @GetMapping("/list")
+    @ApiOperation(value = "证书邮寄资格列表", httpMethod = "GET")
+    public Result<List<CertMailVO>> list() { return ResultFactory.success(mailService.listMyCert()); }
+
+    @PostMapping("/apply")
+    @ApiOperation(value = "提交/编辑邮寄信息", httpMethod = "POST")
+    public Result<Void> apply(@RequestBody @Valid MailApplyDTO dto) {
+        mailService.applyMail(dto); return ResultFactory.success();
+    }
+}
+```
+
+### 5.4 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 收件信息缺失 | 10001 | 请填写收件人、联系电话和收件地址 | 字段级 |
+| 不在可申请区间/状态非可申请 | 30001 | 当前不在可申请邮寄期内 | 拦截 |
+
+---
+
+## 6. personal.notice —— 个人端通知公告（FR-NOTICE-P-01，与主管端物理隔离）
+
+### 6.1 功能逻辑
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 公告列表 | FR-NOTICE-P-01 | 查 `T_NOTICE`(`STATUS='PUBLISHED'` 且已到发布时间) 经 `T_NOTICE_TARGET` 过滤对本人可见；类型 Tab/标题搜索；返回未读数 | 不返回草稿/未到发布时间/不可见 |
+| 公告详情 | FR-NOTICE-P-01 | 查详情；写 `T_NOTICE_READ`(本人已读) | — |
+
+### 6.2 关键方法 —— Controller（注意与 `/admin/notice` 隔离）
+
+```java
+@RestController
+@Api(tags = "个人端-通知公告")
+@RequestMapping("/personal/notice")
+public class PersonalNoticeController {
+
+    @Autowired private PersonalNoticeService noticeService;
+
+    @GetMapping("/list")
+    @ApiOperation(value = "公告列表(本人可见已发布)", httpMethod = "GET")
+    public Result<PageResult<NoticeVO>> list(@Valid NoticeQueryDTO query) {
+        return ResultFactory.success(noticeService.pageMyNotice(query));
+    }
+
+    @GetMapping("/detail")
+    @ApiOperation(value = "公告详情(记已读)", httpMethod = "GET")
+    public Result<NoticeDetailVO> detail(@RequestParam String id) {
+        return ResultFactory.success(noticeService.detailAndRead(id));
+    }
+}
+```
+
+### 6.3 字段校验 / 异常
+
+| 对象 | 字段 | 约束 |
+|------|------|------|
+| NoticeQueryDTO | type | 枚举：全部/通知/公告/政策文件/重要提示；切换重置分页 |
+| NoticeQueryDTO | keyword | 标题模糊（参数化占位） |
+
+| 场景 | 错误码 | 处理 |
+|------|:--:|------|
+| 查看不可见/未发布公告 | 10403 / 60001 | 不返回 |
+
+---
+
+## 7. personal.mock —— 机考模拟入口（FR-MOCK-01，实现状态：待第三方对接）
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 进入机考模拟 | FR-MOCK-01 | ①校验已选所在地市（否则「请先选择所在地市」）②按类型（二级建造师/二级造价工程师）查 `T_MOCK_EXAM_ENTRY` 跳转地址 ③返回跳转参数 | 未选地市拦截；第三方跳转逻辑待对接 |
+
+> 实现状态（SRS 附录 B）：前端当前为提示态，跳转逻辑待第三方机考系统对接；后端先实现地市校验与配置查询。
+
+---
+
+# 第二篇　主管端（`com.sunnada.registrant.exam.main.admin`，路由前缀 `/admin`）
+
+> 主管端可跨考生查询；按管理端已上线角色/权限体系控制（保持原样）。配置类写操作要求项目处于 `CUSTOMIZING`，否则配置锁定（30002）。
+
+## 8. admin.examproject —— 考试项目管理（FR-EP-01~06）★核心
+
+### 8.1 功能逻辑与执行步骤
+
+| 子功能 | SRS | 执行步骤 | 禁止操作 / 拦截边界 |
+|--------|-----|----------|----------|
+| 列表查询 | FR-EP-01 | 按名称/类型/层级/状态查询；排序：状态优先(定制中最前)→创建时间降序→发布时间降序 | — |
+| 新增/编辑 | FR-EP-02 | 两步（基本信息+项目流程）；项目类型自动关联商户(禁编辑) | 编辑仅 `CUSTOMIZING`，否则 30001 |
+| 发布 | FR-EP-03 | 见 8.2 原子步骤 | 仅 `CUSTOMIZING` 可发布 |
+| 设置项目状态 | FR-EP-04 | 按流转规则置目标态(不可选已发布)，原因必填≤100 | 违反流转规则 30001 |
+| 复制 | FR-EP-05 | 复制配置，名称追加「（副本）」，状态重置 CUSTOMIZING | — |
+| 删除 | FR-EP-06 | 非已发布可删 | 已发布 30001「已发布的考试项目不允许删除」 |
+
+### 8.2 核心场景④：考试项目发布（OP-EP-01）原子步骤
+
+> 接口 `POST /admin/exam-project/publish`。
+
+| 原子步骤 | 动作 | SRS | 失败错误码 |
+|:--:|------|------|:--:|
+| E1 入参校验 | projectId 非空 | FR-EP-03 | 10001 |
+| E2 状态校验 | 项目 `STATUS='CUSTOMIZING'` | FR-EP-03 | 30001「仅定制中状态的考试项目允许发布」 |
+| E3 事务更新 | `STATUS: CUSTOMIZING→PUBLISHED`，写 `PUBLISH_TIME` | OP-EP-01 | 回滚 |
+| E4 配置锁定 | 标记 6 个配置 Tab 只读（运行期按项目状态判定） | FR-EP-03 | — |
+| E5 结果封装 | 提示「发布成功」 | — | — |
+
+### 8.3 项目状态机（ExamProjectStatusEnum）
+
+| 状态 | code | 触发条件 | 允许目标态 | 禁止流转 |
+|------|------|----------|------------|----------|
+| 定制中 | CUSTOMIZING | 新增/复制 | PUBLISHED / CLOSED | — |
+| 已发布 | PUBLISHED | 发布(E3) | REG_FINISHED / CLOSED | 不可删、不可改基本信息、6 配置锁定 |
+| 报名结束 | REG_FINISHED | 报名截止 | POST_CHECKING / CLOSED | — |
+| 考后核查中 | POST_CHECKING | 进入核查 | CHECK_FINISHED / CLOSED | — |
+| 核查完成 | CHECK_FINISHED | 核查结束 | CLOSED | — |
+| 已关闭 | CLOSED | 关闭 | — | 终态 |
+
+> 设置状态时**目标态不可选 PUBLISHED**（仅发布动作可达 PUBLISHED）；变更原因必填 ≤100 字。
+
+### 8.4 项目管理流程图（Mermaid）
+
+```mermaid
+stateDiagram-v2
+    [*] --> CUSTOMIZING: 新增/复制
+    CUSTOMIZING --> PUBLISHED: 发布(仅定制中, E2/E3)
+    CUSTOMIZING --> CLOSED: 设置状态
+    PUBLISHED --> REG_FINISHED: 设置状态
+    PUBLISHED --> CLOSED: 设置状态
+    REG_FINISHED --> POST_CHECKING: 设置状态
+    REG_FINISHED --> CLOSED
+    POST_CHECKING --> CHECK_FINISHED
+    POST_CHECKING --> CLOSED
+    CHECK_FINISHED --> CLOSED
+    note right of PUBLISHED
+        发布后: 个人端可报名
+        6 配置Tab锁定(30002)
+        不可删除(30001)
+    end note
+```
+
+### 8.5 关键方法 —— Controller + Service
+
+```java
+@RestController
+@Api(tags = "主管端-考试项目管理")
+@RequestMapping("/admin/exam-project")
+public class ExamProjectController {
+
+    @Autowired private ExamProjectService projectService;
+
+    @GetMapping("/list")
+    @ApiOperation(value = "考试项目列表", httpMethod = "GET")
+    public Result<PageResult<ExamProjectVO>> list(@Valid ExamProjectQueryDTO query) {
+        return ResultFactory.success(projectService.pageProjects(query));
+    }
+
+    @PostMapping("/save")
+    @ApiOperation(value = "新增/编辑考试项目", httpMethod = "POST")
+    public Result<String> save(@RequestBody @Valid ExamProjectSaveDTO dto) {
+        return ResultFactory.success(projectService.saveProject(dto));
+    }
+
+    @PostMapping("/publish")
+    @ApiOperation(value = "发布考试项目(仅定制中)", httpMethod = "POST")
+    public Result<Void> publish(@RequestBody @Valid IdDTO dto) {
+        projectService.publish(dto.getId()); return ResultFactory.success();
+    }
+
+    @PostMapping("/change-status")
+    @ApiOperation(value = "设置项目状态", httpMethod = "POST")
+    public Result<Void> changeStatus(@RequestBody @Valid ProjectStatusDTO dto) {
+        projectService.changeStatus(dto); return ResultFactory.success();
+    }
+
+    @PostMapping("/copy")
+    @ApiOperation(value = "复制项目", httpMethod = "POST")
+    public Result<String> copy(@RequestBody @Valid IdDTO dto) {
+        return ResultFactory.success(projectService.copy(dto.getId()));
+    }
+
+    @PostMapping("/delete")
+    @ApiOperation(value = "删除项目(非已发布)", httpMethod = "POST")
+    public Result<Void> delete(@RequestBody @Valid IdDTO dto) {
+        projectService.delete(dto.getId()); return ResultFactory.success();
+    }
+}
+```
+
+```java
+@Service
+public class ExamProjectServiceImpl implements ExamProjectService {
+
+    @Autowired private ExamProjectMapper projectMapper;
+
+    @Override
+    @OperationLog(module = "考试项目", type = "发布")
+    @Transactional(rollbackFor = Exception.class)
+    public void publish(String id) {
+        ExamProjectPO p = projectMapper.selectById(id);
+        if (p == null) throw new BusinessException(ErrorCodeEnum.PARAM_MISSING.getCode(), "项目不存在");
+        // E2 仅定制中可发布
+        if (!ExamProjectStatusEnum.CUSTOMIZING.name().equals(p.getStatus())) {
+            throw new BusinessException(ErrorCodeEnum.PROJECT_STATUS_NOT_ALLOW.getCode(),
+                    "仅定制中状态的考试项目允许发布");
+        }
+        p.setStatus(ExamProjectStatusEnum.PUBLISHED.name());
+        p.setPublishTime(new Date());
+        projectMapper.updateById(p);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void delete(String id) {
+        ExamProjectPO p = projectMapper.selectById(id);
+        if (ExamProjectStatusEnum.PUBLISHED.name().equals(p.getStatus())) {
+            throw new BusinessException(ErrorCodeEnum.PROJECT_STATUS_NOT_ALLOW.getCode(),
+                    "已发布的考试项目不允许删除");
+        }
+        projectMapper.deleteById(id);
+    }
+}
+```
+
+### 8.6 配置锁定通用校验（供 config 六子域复用）
+
+```java
+// 配置写操作统一前置：项目非定制中则锁定
+public void assertConfigEditable(String projectId) {
+    String status = projectMapper.selectStatusById(projectId);
+    if (!ExamProjectStatusEnum.CUSTOMIZING.name().equals(status)) {
+        throw new BusinessException(ErrorCodeEnum.CONFIG_LOCKED.getCode(),
+            "项目已发布，不允许修改此配置；如需调整请复制项目后在新项目中修改");
+    }
+}
+```
+
+### 8.7 字段校验 —— DTO/PO
+
+| 对象 | 字段 | 类型 | 必填 | 约束 |
+|------|------|------|:--:|------|
+| ExamProjectSaveDTO | projectName | String | 是 | `@NotBlank @Length(max=100)` |
+| ExamProjectSaveDTO | projectType/examLevel/examTerm | String | 是 | `@NotBlank` |
+| ExamProjectSaveDTO | regBeginTime/regEndTime | Date | 是 | 开始<截止 |
+| ProjectStatusDTO | targetStatus | String | 是 | 枚举，且不可为 PUBLISHED |
+| ProjectStatusDTO | reason | String | 是 | `@NotBlank @Length(max=100)` |
+| T_EXAM_PROJECT(PO) | MERCHANT_ID | String | — | 按项目类型自动关联，禁编辑 |
+| T_EXAM_PROJECT(PO) | EXAM_CODE | String | — | 按年份+流水号自动生成，禁编辑 |
+| T_EXAM_PROJECT(PO) | STATUS | String | 是 | ExamProjectStatusEnum |
+
+### 8.8 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 非定制中发布 | 30001 | 仅定制中状态的考试项目允许发布 | 拦截 |
+| 已发布删除 | 30001 | 已发布的考试项目不允许删除 | 拦截 |
+| 已发布编辑基本信息 | 30001 | 已发布及之后状态不允许编辑项目基本信息 | 按钮禁用+兜底 |
+| 状态流转违规/目标选已发布 | 30001 | 当前项目状态不允许该操作 | 拦截 |
+| 变更原因缺失/超100字 | 10001/10002 | 请填写变更原因 | 字段级 |
+
+---
+
+## 9. admin.config.* —— 项目配置六子域（发布后锁定）
+
+> 公共约束：写操作先 `assertConfigEditable(projectId)`（8.6）；项目数据按 `projectId` 隔离；引用上期覆盖当前（二次确认）。
+
+### 9.1 config.file 考试文件管理（FR-CFG-FILES-01）
+
+| 项 | 设计 |
+|----|------|
+| 执行步骤 | ①`assertConfigEditable` ②校验文件类型(NOTICE/COMMITMENT)、标题、正文必填、附件≤5/单个≤10MB ③唯一性校验 `(PROJECT_ID,FILE_TYPE)` ④写 `T_EXAM_FILE` + 附件 `T_BIZ_ATTACHMENT` |
+| 拦截边界 | 同项目同类型重复→30003「同一个考试项目只允许同一个文件类型保存一次」；附件>5→30005 |
+| 联动 | 个人端报名步骤 0/1 渲染（FR-REG-01/02，DF-02 实时） |
+| Controller | `POST /admin/exam-project/{projectId}/files/save`、`/delete`、`GET /list` |
+
+### 9.2 config.indicator 报名指标管理（FR-CFG-IND-01）
+
+| 项 | 设计 |
+|----|------|
+| 执行步骤 | ①从 `T_INDICATOR_LIB` 选指标(≥1) ②配置显示名/提示/控件/必填/可改/顺序 ③基础指标不可改 ④写 `T_PROJECT_INDICATOR`；支持引用上期(覆盖)、报名表预览 |
+| 拦截边界 | 基础指标修改拦截；select 控件须配字典类型→80001 |
+| 联动 | 控制个人端「填写报考信息」字段渲染（FR-REG-03，9.3） |
+
+### 9.3 config.process 报名流程设置（FR-CFG-PROC-01）
+
+| 项 | 设计 |
+|----|------|
+| 执行步骤 | 维护 7 个固定活动(顺序/温馨提示/起止时间/是否允许考生修改报考/启停用) + 专项设置(报考信息/证明材料/信息确认/缴费，存 `CLOB` JSON)；引用上期、批量设置时间 |
+| 拦截边界 | 活动名称只读；锁定状态全局只读 |
+| 联动 | 控制个人端步骤顺序/提示/权限/专项规则（9.2） |
+
+### 9.4 config.subject 考试科目设置（FR-CFG-SUBJ-01）
+
+| 项 | 设计 |
+|----|------|
+| 执行步骤 | 维护科目(标准名称/展示名称/代码/类型/性质/商户自动回填/收费标准/考试起止时间/状态)；批量启停用、引用上期 |
+| 拦截边界 | 考试开始时间须早于结束时间→10002；已报考科目不可删(30004，可停用「该科目已有考生报考，无法删除」)；代码重复→30003 |
+| 联动 | 作为级别专业绑定与个人端报考科目数据源 |
+
+### 9.5 config.levelmajor 级别专业设置（FR-CFG-LM-01）
+
+| 项 | 设计 |
+|----|------|
+| 执行步骤 | 级别管理(考全科/免一科/免两科/增项，成绩滚动年限仅考全科且项目开启滚动)；专业管理(按级别绑定必选/可选科目，科目源自 9.4)；引用上期 |
+| 拦截边界 | 删级别须先删该级别下所有专业→30004「请先删除该级别下的所有专业」；已报考专业不可删→30004；同级别专业名不可重复→30003 |
+| 联动 | 控制个人端级别/专业/科目三级联动（FR-REG-05，9.4，见概要 4.3 代码示例） |
+
+### 9.6 config.proof 证明材料配置（FR-CFG-PM-01）
+
+| 项 | 设计 |
+|----|------|
+| 执行步骤 | 报考条件(代码自动生成 MS/ZX，适用级别排除考全科，条件类型，适用专业，个人端是否展示)；证明材料(类型/生成方式[报名申请表固定 SYSTEM]/关联报考条件多选/是否必须/格式/份数 1~20/大小 1~50MB/状态)；写 `T_PROOF_CONDITION`/`T_PROOF_MATERIAL`/`T_PROOF_MATERIAL_COND` |
+| 拦截边界 | 被材料引用的条件不可删→30004「该报考条件已被证明材料引用，不能删除」；默认报名表材料不可删→30004 |
+| 联动 | 控制个人端「上传证明材料」动态渲染（FR-REG-06，9.5） |
+
+### 9.7 config 子域统一异常
+
+| 场景 | 错误码 | 提示 |
+|------|:--:|------|
+| 项目已发布改配置 | 30002 | 项目已发布，不允许修改此配置；如需调整请复制项目后在新项目中修改 |
+| 唯一性冲突(文件类型/科目代码/专业名) | 30003 | 对应原文 |
+| 删除受限(已报考/被引用) | 30004 | 对应原文 |
+| 附件超 5 | 30005 | 最多只能上传 5 个附件 |
+| 时间区间非法(科目起止) | 10002 | 考试开始时间必须早于考试结束时间 |
+
+---
+
+## 10. admin.reginfo —— 报名信息管理（FR-RI-01~05）
+
+### 10.1 功能逻辑与拦截边界
+
+| 子功能 | SRS | 执行步骤 | 禁止操作 / 拦截边界 |
+|--------|-----|----------|----------|
+| 报名信息查询 | FR-RI-01 | 按姓名/证件号/考务状态查 `T_REG`（仅 `SUCCESS/ARRANGED`）；标注新/老考生；证件号脱敏 | 仅返回报名成功/已编排 |
+| 基本信息修改 | FR-RI-02 | 校验 `SCORE_PUBLISHED='0'` → 修改基本信息(不含报考信息/科目) → 即时生效 | 成绩已出→50003 |
+| 材料业绩修改 | FR-RI-03 | 同上前置；改证明材料 + 工作业绩(至少一项) | 成绩已出禁止打开 |
+| 替换专业 | FR-RI-04 | 选新专业 → 二次确认 → 科目按新专业重置 | 未选新专业拦截 |
+| 订单明细/打印报名表 | FR-RI-05 | 查订单 `T_PAY_ORDER` + 报考科目；生成报名表 PDF | — |
+
+### 10.2 关键方法 —— Controller（主管端，跨考生）
+
+```java
+@RestController
+@Api(tags = "主管端-报名信息管理")
+@RequestMapping("/admin/reg-info")
+public class RegInfoController {
+
+    @Autowired private RegInfoService regInfoService;
+
+    @GetMapping("/list")
+    @ApiOperation(value = "报名信息查询(仅报名成功/已编排)", httpMethod = "GET")
+    public Result<PageResult<RegInfoVO>> list(@Valid RegInfoQueryDTO query) {
+        return ResultFactory.success(regInfoService.pageRegInfo(query));
+    }
+
+    @PostMapping("/base-info/save")
+    @ApiOperation(value = "基本信息修改(成绩未出)", httpMethod = "POST")
+    public Result<Void> saveBaseInfo(@RequestBody @Valid RegBaseInfoDTO dto) {
+        regInfoService.modifyBaseInfo(dto); return ResultFactory.success();
+    }
+
+    @PostMapping("/replace-major")
+    @ApiOperation(value = "替换专业", httpMethod = "POST")
+    public Result<Void> replaceMajor(@RequestBody @Valid ReplaceMajorDTO dto) {
+        regInfoService.replaceMajor(dto); return ResultFactory.success();
+    }
+}
+```
+
+### 10.3 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 成绩已出改基本信息/材料业绩 | 50003 | 该考生成绩已出，基本信息不可再修改。 | 禁用保存+兜底 |
+| 替换专业未选新专业 | 10001 | 请选择新专业 | 字段级 |
+
+---
+
+## 11. admin.infomodify —— 信息修改设置 / 受理（FR-IMS-01 / FR-IMA-01）★核心（审核）
+
+### 11.1 功能逻辑
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 信息修改设置 | FR-IMS-01 | 维护可修改类型(信息大类/项目/类型名/自动审核/申请说明/状态) → 写 `T_INFO_MODIFY_SETTING`；引用上期 | 必填校验「请填写必填项」 |
+| 信息修改受理 | FR-IMA-01 | 见 11.2 原子步骤 | 见 11.2 |
+
+### 11.2 核心场景⑤：信息修改审核（OP-IMA-01）原子步骤
+
+> 接口 `POST /admin/info-modify-accept/audit`。个人端申请入口在 `personal.home`（FR-PH-04）；自动审核类型在申请时即置 `NO_NEED`。
+
+| 原子步骤 | 动作 | SRS | 失败错误码 |
+|:--:|------|------|:--:|
+| A1 入参校验 | applyId 非空；逐字段审核结论必选 | FR-IMA-01 | 10001 / 50002「请选择审核结论」 |
+| A2 前置拦截 | 申请状态须 `UNAUDITED` | FR-IMA-01 | 30001 |
+| A3 逐字段判定 | 每字段 PASS/REJECT；自动审核字段视同 NO_NEED | OP-IMA-01 | — |
+| A4 事务写库 | 更新 `T_INFO_MODIFY_FIELD.CONCLUSION/OPINION` + `T_INFO_MODIFY_APPLY.STATUS` | OP-IMA-01 | 回滚 |
+| A5 回写报名信息 | **仅 PASS/NO_NEED 字段**同步回写 `T_REG`（DF-04） | DF-04 | 回滚 |
+| A6 结果封装 | 提示「审核完成，已同步更新报名信息：{字段}」/「无字段同步」 | — | — |
+
+> 禁止操作：REJECT 字段不回写报名信息；已审核(非 UNAUDITED)不可重复审核；越端访问拦截。
+
+### 11.3 信息修改审核流程图（Mermaid）
+
+```mermaid
+flowchart TD
+    A[POST /admin/info-modify-accept/audit] --> B{入参: applyId + 每字段结论}
+    B -- 结论缺失 --> E1[50002 请选择审核结论]
+    B -- 通过 --> C{申请状态 = UNAUDITED}
+    C -- 否 --> E2[30001 当前状态不允许该操作]
+    C -- 是 --> D[逐字段判定 PASS/REJECT; 自动审核=NO_NEED]
+    D --> F[(事务: 写字段结论 + 申请状态)]
+    F --> G[仅 PASS/NO_NEED 字段回写 T_REG]
+    F -- DB异常 --> E3[90002 系统异常 / 回滚]
+    G --> H{有字段同步?}
+    H -- 有 --> I[审核完成, 已同步更新报名信息: 字段]
+    H -- 无 --> J[审核完成, 未同步任何字段至报名信息]
+```
+
+### 11.4 状态机 —— 信息修改申请（InfoModifyStatusEnum）
+
+| 状态 | code | 触发条件 | 禁止流转 | 异常流转 |
+|------|------|----------|----------|----------|
+| 未审核 | UNAUDITED | 考生提交申请(FR-PH-04) | — | — |
+| 审核通过 | PASS | 主管审核通过(A4)，字段回写 | 不可再审 | 回写失败整体回滚 |
+| 审核不通过 | REJECT | 主管审核不通过 | 不可再审 | — |
+| 无需审核 | NO_NEED | 该类型自动审核(申请即置) | — | — |
+
+### 11.5 关键方法 —— Service（事务 + 仅通过字段回写）
+
+```java
+@Service
+public class InfoModifyAcceptServiceImpl implements InfoModifyAcceptService {
+
+    @Autowired private InfoModifyApplyMapper applyMapper;
+    @Autowired private InfoModifyFieldMapper fieldMapper;
+    @Autowired private RegMapper regMapper;
+
+    @Override
+    @OperationLog(module = "信息修改受理", type = "审核")
+    @Transactional(rollbackFor = Exception.class)
+    public AuditResultVO audit(InfoModifyAuditDTO dto) {
+        InfoModifyApplyPO apply = applyMapper.selectById(dto.getApplyId());
+        // A2 状态前置
+        if (apply == null || !InfoModifyStatusEnum.UNAUDITED.name().equals(apply.getStatus())) {
+            throw new BusinessException(ErrorCodeEnum.PROJECT_STATUS_NOT_ALLOW.getCode(),
+                    "当前状态不允许该操作");
+        }
+        List<String> synced = new ArrayList<>();
+        for (FieldConclusionDTO f : dto.getFields()) {
+            // A1 结论必选
+            if (StringUtils.isBlank(f.getConclusion())) {
+                throw new BusinessException(ErrorCodeEnum.AUDIT_CONCLUSION_MISSING.getCode(),
+                        "请选择审核结论");
+            }
+            fieldMapper.updateConclusion(f.getFieldId(), f.getConclusion(), f.getOpinion());
+            // A5 仅 PASS/NO_NEED 回写报名信息（DF-04）
+            String c = f.getConclusion();
+            if (InfoModifyStatusEnum.PASS.name().equals(c)
+                    || InfoModifyStatusEnum.NO_NEED.name().equals(c)) {
+                regMapper.updateRegField(apply.getRegId(), f.getFieldKey(), f.getNewValue());
+                synced.add(f.getFieldName());
+            }
+        }
+        // 整体申请状态：含 REJECT→REJECT，否则 PASS（全自动则 NO_NEED）
+        apply.setStatus(resolveApplyStatus(dto.getFields()));
+        apply.setAuditor(HttpContextUtil.getUserName());
+        apply.setAuditTime(new Date());
+        applyMapper.updateById(apply);
+        return new AuditResultVO(synced);
+    }
+}
+```
+
+### 11.6 字段校验
+
+| 对象 | 字段 | 类型 | 必填 | 约束 |
+|------|------|------|:--:|------|
+| InfoModifyAuditDTO | applyId | String | 是 | `@NotBlank` |
+| FieldConclusionDTO | conclusion | String | 是 | PASS/REJECT/NO_NEED，缺失→50002 |
+| InfoModifySettingDTO | typeName | String | 是 | `@NotBlank` |
+| InfoModifySettingDTO | autoAudit | Boolean | — | 开启则申请即 NO_NEED，审核人「系统自动审核」 |
+| T_INFO_MODIFY_APPLY(PO) | STATUS | String | 是 | InfoModifyStatusEnum |
+| T_INFO_MODIFY_FIELD(PO) | CONCLUSION | String | — | 仅 PASS/NO_NEED 回写 T_REG |
+
+### 11.7 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 审核结论缺失 | 50002 | 请选择审核结论 | 字段级 |
+| 重复审核(非未审核) | 30001 | 当前状态不允许该操作 | 拦截 |
+| 不可申请修改(类型未启用) | 50001 | 当前不可申请信息修改 | 入口隐藏+兜底 |
+
+---
+
+## 12. admin.stat —— 报名情况统计 / 缴费信息统计（FR-STAT-REG-01 / FR-STAT-PAY-01）
+
+### 12.1 功能逻辑
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 报名情况统计 | FR-STAT-REG-01 | 按级别/专业聚合报考/缴费/未缴费人数；弹窗按地市+级别/专业/科目维度(含缴费率)；Excel 导出 | — |
+| 缴费信息统计 | FR-STAT-PAY-01 | 按订单号/报名序号/证件号/商户/状态查询；汇总(全量)总额/已缴/未支付/重复缴费；排序 未支付→重复→已缴；未支付订单刷新(向支付渠道查询并回写) | 未支付刷新调三方，异常 90001 |
+
+### 12.2 关键方法 —— Mapper（复杂统计双库 XML）
+
+```java
+public interface PaymentStatsMapper extends BaseMapper<PayOrderPO> {
+    PayStatSummaryVO summary(@Param("q") PaymentStatsQueryDTO q);
+}
+```
+
+```xml
+<!-- 缴费汇总：基于全量数据，Oracle/达梦通用（CASE WHEN + NVL，无方言函数） -->
+<select id="summary" resultType="com.sunnada....vo.PayStatSummaryVO">
+    SELECT
+        NVL(SUM(AMOUNT), 0)                                            AS totalAmount,
+        NVL(SUM(CASE WHEN ORDER_STATUS = 'PAID' THEN AMOUNT ELSE 0 END), 0) AS paidAmount,
+        NVL(SUM(CASE WHEN ORDER_STATUS = 'UNPAID' THEN 1 ELSE 0 END), 0)    AS unpaidCount,
+        NVL(SUM(CASE WHEN ORDER_STATUS = 'DUPLICATE' THEN 1 ELSE 0 END), 0) AS duplicateCount
+    FROM T_PAY_ORDER
+    WHERE PROJECT_ID = #{q.projectId}
+    <if test="q.merchantId != null and q.merchantId != ''">
+        AND MERCHANT_ID = #{q.merchantId}
+    </if>
+</select>
+```
+
+### 12.3 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 未支付订单刷新-渠道异常 | 90001 | 第三方接口异常，请稍后重试 | 遮罩降级；无未支付时弹「当前无未支付订单，无需刷新。」 |
+
+---
+
+## 13. admin.admitticket —— 准考证号管理（FR-AT-01~02）
+
+### 13.1 功能逻辑
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 准考证导入 | FR-AT-01 | 仅 xlsx/xls；EasyExcel 解析 → 写 `T_ADMIT_TICKET` | 非 xlsx/xls→40003 |
+| 发布与打印时间 | FR-AT-02 | 打印起止时间必填且结束>开始 → 写 `T_ADMIT_PUBLISH`(`PUBLISH_STATUS='PUBLISHED'`) | 时间缺失「请填写完整打印时间」 |
+| 在线预览/导出 | FR-AT-02 | 预览同个人端；导出 Excel | — |
+
+### 13.2 状态机 —— 准考证发布（AdmitPublishStatusEnum）
+
+| 状态 | code | 触发 | 联动 |
+|------|------|------|------|
+| 未发布 | UNPUBLISHED | 初始/导入后 | 个人端无下载入口 |
+| 已发布 | PUBLISHED | 设置打印时间并发布(FR-AT-02) | 仅打印期内个人端显示「下载准考证」(联动 11.6) |
+
+### 13.3 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 导入非 xlsx/xls | 40003 | 仅支持 .xlsx/.xls | toast |
+| 打印时间缺失 | 10001 | 请填写完整打印时间 | 字段级 |
+| 结束≤开始 | 10002 | 结束时间须晚于开始时间 | 字段级 |
+
+---
+
+## 14. admin.score —— 成绩管理 / 成绩复核管理（FR-SE-01~03 / FR-SR-01~02）
+
+### 14.1 功能逻辑与拦截边界
+
+| 子功能 | SRS | 执行步骤 | 禁止操作 / 拦截边界 |
+|--------|-----|----------|----------|
+| 成绩导入与查询 | FR-SE-01 | 默认不显示，须按筛选查询；导入(模板) → 写 `T_SCORE`+`T_SUBJECT_SCORE` | 未筛选不展示数据 |
+| 设置合格线 | FR-SE-02 | 各科合格线 0~150 → 写 `T_PASS_LINE` → 回写各科 `QUALIFIED`(DF-06) | 越界→60003 |
+| 发布/撤销/取消 | FR-SE-03 | 发布前校验该考期全部录入；撤销后个人端不可查；取消填原因，保留原始(DF-05) | 未全部录入→60004；取消须原因 |
+| 设置可复核科目 | FR-SR-01 | 选考期+勾选允许复核科目+设申请时间范围 → 写 `T_REVIEW_SETTING` | 考期/时间必填 |
+| 登记并发布复核结果 | FR-SR-02 | 登记复核成绩(0~150)+核查结果(必选) → `REVIEW_STATUS→PROCESSED`；发布复核结果 | 核查结果缺失→60002/必选校验 |
+
+### 14.2 成绩发布状态机（ScorePublishStatusEnum）
+
+| 状态 | code | 触发条件 | 禁止流转 | 异常流转 |
+|------|------|----------|----------|----------|
+| 未发布 | UNPUBLISHED | 导入/撤销后(OP-SE-02) | — | — |
+| 已发布 | PUBLISHED | 整批发布(OP-SE-01，须全部录入) | 未全部录入不可发布 | 发布失败保持未发布+日志 |
+| 已取消 | CANCELLED | 取消(OP-SE-03，须原因) | 物理删除禁止；不再作为取证有效数据 | — |
+
+### 14.3 成绩发布流程图（Mermaid）
+
+```mermaid
+flowchart TD
+    A[POST /admin/score-entry/publish] --> B{选中考期}
+    B -- 未选 --> E1[10001 参数缺失]
+    B -- 选中 --> C{该考期成绩全部录入?}
+    C -- 否 --> E2[60004 存在未录入成绩, 不允许发布]
+    C -- 是 --> D[(事务: PUBLISH_STATUS UNPUBLISHED->PUBLISHED)]
+    D --> F[个人端可查询成绩]
+    D -. 撤销 .-> G[PUBLISHED->UNPUBLISHED, 个人端不可查]
+    D -. 取消(须原因) .-> H[->CANCELLED 保留原始记录, 不作取证有效数据]
+```
+
+### 14.4 关键方法 —— Service（设置合格线回写）
+
+```java
+@Service
+public class ScoreEntryServiceImpl implements ScoreEntryService {
+
+    @Autowired private PassLineMapper passLineMapper;
+    @Autowired private SubjectScoreMapper subjectScoreMapper;
+
+    @Override
+    @OperationLog(module = "成绩录入", type = "设置合格线")
+    @Transactional(rollbackFor = Exception.class)
+    public void savePassLine(PassLineSaveDTO dto) {
+        for (SubjectPassLineDTO s : dto.getLines()) {
+            // 0~150 兜底校验
+            if (s.getPassLine() == null
+                    || s.getPassLine().compareTo(new BigDecimal("0")) < 0
+                    || s.getPassLine().compareTo(new BigDecimal("150")) > 0) {
+                throw new BusinessException(ErrorCodeEnum.PASS_LINE_OUT_RANGE.getCode(),
+                        "科目「" + s.getSubjectName() + "」的本期合格线须在 0～150 之间");
+            }
+            passLineMapper.upsert(dto.getProjectId(), dto.getExamTerm(), s);
+        }
+        // DF-06 回写各科合格状态：ORIGIN_SCORE >= PASS_LINE -> QUALIFIED='1'
+        subjectScoreMapper.refreshQualified(dto.getProjectId(), dto.getExamTerm());
+    }
+}
+```
+
+```xml
+<!-- 回写合格状态：达梦/Oracle 通用（关联更新用 EXISTS 子查询，避免库差异 UPDATE-JOIN 语法） -->
+<update id="refreshQualified">
+    UPDATE T_SUBJECT_SCORE ss
+    SET ss.QUALIFIED = (
+        SELECT CASE WHEN ss.ORIGIN_SCORE >= pl.PASS_LINE THEN '1' ELSE '0' END
+        FROM T_PASS_LINE pl
+        WHERE pl.PROJECT_ID = #{projectId} AND pl.EXAM_TERM = #{examTerm}
+          AND pl.SUBJECT_ID = ss.SUBJECT_ID
+    ),
+    ss.PASS_LINE = (
+        SELECT pl.PASS_LINE FROM T_PASS_LINE pl
+        WHERE pl.PROJECT_ID = #{projectId} AND pl.EXAM_TERM = #{examTerm}
+          AND pl.SUBJECT_ID = ss.SUBJECT_ID
+    )
+    WHERE EXISTS (
+        SELECT 1 FROM T_SCORE s
+        WHERE s.ID = ss.SCORE_ID AND s.PROJECT_ID = #{projectId} AND s.EXAM_TERM = #{examTerm}
+    )
+</update>
+```
+
+### 14.5 字段校验
+
+| 对象 | 字段 | 类型 | 必填 | 约束 |
+|------|------|------|:--:|------|
+| PassLineSaveDTO | examTerm | String | 是 | `@NotBlank` |
+| SubjectPassLineDTO | passLine | BigDecimal | 是 | `0~150`，否则 60003 |
+| ScoreReviewResultDTO | conclusion | String | 是 | SCORE_CORRECT/SCORE_WRONG，缺失→60002 |
+| ScoreCancelDTO | cancelReason | String | 是 | `@NotBlank` |
+| T_SUBJECT_SCORE(PO) | QUALIFIED | CHAR(1) | — | 合格线回写结果 |
+
+### 14.6 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 合格线越界 | 60003 | 科目「…」的本期合格线须在 0～150 之间 | 字段级 |
+| 发布前未全部录入 | 60004 | 存在未录入成绩，不允许发布 | toast(含条数) |
+| 取消未填原因 | 10001 | 请填写取消原因 | 字段级 |
+| 复核核查结果缺失 | 60002 | 请选择核查结果 | 字段级 |
+
+---
+
+## 15. admin.postexamcheck —— 考后核查（FR-PEC-S-01 / FR-PEC-Q-01）
+
+### 15.1 功能逻辑与拦截边界
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 检查项目设置 | FR-PEC-S-01 | 维护核查项目(名称/核查范围 ALL/QUALIFIED/UNQUALIFIED/CUSTOM/起止/提示)；按报名地区设核查流程环节(每地区≥1)；批量设置须先勾选 | 自定义区间最低分≤最高分；区域「进行中」后锁环节 |
+| 考后资格核查 | FR-PEC-Q-01 | 查核查人员；审核(环节自动带入/结果必选/意见)；退回本环节；一键核查通过；设核查时间；导出 | 见 15.2 状态流转 |
+
+### 15.2 核查状态机（CheckStatusEnum，流转见 15.3）
+
+| 状态 | code | 触发条件 | 禁止流转 | 异常流转 |
+|------|------|----------|----------|----------|
+| 待建设局审核 | WAIT_JS | 办件生成 | — | 不通过→FAILED |
+| 待人社局审核 | WAIT_RS | 建设局通过 | — | 不通过→FAILED |
+| 资格核查通过 | PASSED | 末环节通过 | — | 整体结束隔天发证(DF-07) |
+| 核查不通过 | FAILED | 任一环节不通过 | — | — |
+| 退回补正 | （AUDIT_RESULT=RETURN） | 退回 | — | 考生需补充材料 |
+
+### 15.3 核查流转图（Mermaid）
+
+```mermaid
+stateDiagram-v2
+    [*] --> WAIT_JS: 核查办件生成
+    WAIT_JS --> WAIT_RS: 建设局审核通过
+    WAIT_JS --> FAILED: 建设局不通过
+    WAIT_JS --> WAIT_JS: 退回补正(RETURN, 考生补材料)
+    WAIT_RS --> PASSED: 人社局审核通过(末环节)
+    WAIT_RS --> FAILED: 人社局不通过
+    PASSED --> [*]: 整个项目核查结束隔天生成资格证书(DF-07)
+    FAILED --> [*]
+    note right of WAIT_JS
+        审核结果必选(PASS/REJECT/RETURN), 否则 70001
+        虚假学历标注来源违纪管理
+    end note
+```
+
+### 15.4 关键方法 —— Controller
+
+```java
+@RestController
+@Api(tags = "主管端-考后资格核查")
+@RequestMapping("/admin/post-exam-check/qual-check")
+public class PostExamQualCheckController {
+
+    @Autowired private QualCheckService qualCheckService;
+
+    @GetMapping("/list")
+    @ApiOperation(value = "核查人员列表", httpMethod = "GET")
+    public Result<PageResult<QualCheckVO>> list(@Valid QualCheckQueryDTO q) {
+        return ResultFactory.success(qualCheckService.pageCheck(q));
+    }
+
+    @PostMapping("/audit")
+    @ApiOperation(value = "核查审核(结果必选)", httpMethod = "POST")
+    public Result<Void> audit(@RequestBody @Valid QualCheckAuditDTO dto) {
+        qualCheckService.audit(dto); return ResultFactory.success();
+    }
+
+    @PostMapping("/pass-all")
+    @ApiOperation(value = "一键核查通过", httpMethod = "POST")
+    public Result<Void> passAll(@RequestBody @Valid IdsDTO dto) {
+        qualCheckService.passAll(dto.getIds()); return ResultFactory.success();
+    }
+}
+```
+
+### 15.5 字段校验 / 异常
+
+| 对象 | 字段 | 约束 |
+|------|------|------|
+| CheckProjectDTO | checkScope | ALL/QUALIFIED/UNQUALIFIED/CUSTOM；CUSTOM 时 MIN_SCORE≤MAX_SCORE |
+| CheckStepFlowDTO | steps | 每地区至少一个环节，否则 70002 |
+| QualCheckAuditDTO | auditResult | PASS/REJECT/RETURN 必选，缺失→70001 |
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 审核结果缺失 | 70001 | 请选择核查结果 | 字段级 |
+| 地区无环节/分数区间非法 | 70002 | 核查流程配置非法 | toast |
+| 批量设置未勾选项目 | 10001 | 请先勾选需要批量设置核查流程的项目 | toast |
+
+---
+
+## 16. admin.cert —— 证书数据 / 邮寄申请 / 电子证照（FR-CD-01 / FR-MA-01 / FR-EP-PUSH-01）
+
+### 16.1 功能逻辑与拦截边界
+
+| 子功能 | SRS | 执行步骤 | 禁止操作 / 拦截边界 |
+|--------|-----|----------|----------|
+| 证书数据维护 | FR-CD-01 | 查询/编辑 `T_CERT_DATA`（资格名/专业/姓名/证件号/证书编号/可申请邮寄日期闭区间/状态全必填）；模板下载 | 结束须晚于开始→70003；导入按钮 UI 预留逻辑待实现 |
+| 邮寄申请管理 | FR-MA-01 | 只读列表查 `T_CERT_MAIL`（个人端申请） | 查询/重置/导出 UI 预留逻辑待实现 |
+| 电子证照推送 | FR-EP-PUSH-01 | 查 `T_ECERT_PUSH`；重新推送(失败/存量)；注销证书(选中行+确认)；查日志 `T_ECERT_PUSH_LOG`；历史待处理提示 | 注销/重推见 16.2 状态 |
+
+### 16.2 电子证照状态（EcertPushStatusEnum / EcertCertStatusEnum）
+
+| 维度 | 状态 | 触发 / 约束 |
+|------|------|------|
+| 推送状态 | UNPUSHED/PUSHED/PUSH_FAILED/STOCK_PENDING | 注销后推送状态恢复 UNPUSHED 并纳入定时任务重推(DF-08) |
+| 证书状态 | VALID/CANCELLED | 注销→CANCELLED；2014 及之前未推送/失败为历史待处理；部分失败因人员未上传头像(联动 11.13) |
+
+### 16.3 关键方法 —— Service（注销证书）
+
+```java
+@Service
+public class EcertPushServiceImpl implements EcertPushService {
+
+    @Autowired private EcertPushMapper pushMapper;
+
+    @Override
+    @OperationLog(module = "电子证照", type = "注销证书")
+    @Transactional(rollbackFor = Exception.class)
+    public int cancelCerts(List<String> ids) {
+        if (CollectionUtils.isEmpty(ids)) {
+            throw new BusinessException(ErrorCodeEnum.PARAM_MISSING.getCode(), "请选择要注销的证书");
+        }
+        // 证书状态->CANCELLED，推送状态->UNPUSHED，纳入定时任务重推(DF-08)
+        return pushMapper.cancelAndRequeue(ids,
+                EcertCertStatusEnum.CANCELLED.name(), EcertPushStatusEnum.UNPUSHED.name());
+    }
+}
+```
+
+### 16.4 字段校验 / 异常
+
+| 对象 | 字段 | 约束 / 脱敏 |
+|------|------|------|
+| CertDataSaveDTO | applyBeginTime/applyEndTime | 闭区间精确到秒，结束>开始，否则 70003 |
+| CertDataSaveDTO | status | CertStatusEnum（可申请/已申请/不可申请） |
+| CertDataVO / EcertPushVO | idCard | 脱敏 |
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 邮寄日期结束≤开始 | 70003 | 结束时间须晚于开始时间 | 字段级 |
+| 注销未选行 | 10001 | 请选择要注销的证书 | toast |
+| 证照推送三方异常 | 90001 | 第三方接口异常，请稍后重试 | 降级，纳入重试队列 |
+
+> 实现状态（SRS 附录 B）：证书数据导入、邮寄申请查询/导出 UI 预留逻辑待实现，后端按 FR 实现完整能力。
+
+---
+
+## 17. admin.blacklist —— 违纪 / 黑名单 / 历史资料解锁（FR-VIO-01 / FR-BL-01 / FR-CA-01）
+
+### 17.1 功能逻辑与拦截边界
+
+| 子功能 | SRS | 执行步骤 | 拦截边界 |
+|--------|-----|----------|----------|
+| 违纪管理 | FR-VIO-01 | 查 `T_VIOLATION`(类型 考试作弊/持假证/代考/虚假学历)；「未处理」可处理→`HANDLED` | 虚假学历记录供考后核查标注 |
+| 考生黑名单 | FR-BL-01 | 查 `T_BLACKLIST`；删除(确认) | 查询/导入/编辑 UI 预留 |
+| 历史资料解锁 | FR-CA-01 | 新增解锁记录(人员 personId/范围 PHOTO/SIGNATURE/BASE_INFO/原因必填)；解除/恢复锁定写 `T_ARCHIVE_UNLOCK` + 回写 `T_PERSON` 锁定标志 | 不删除历史报名/成绩/证书业务数据(DF-11) |
+
+### 17.2 字段校验 / 异常
+
+| 对象 | 字段 | 约束 |
+|------|------|------|
+| ArchiveUnlockDTO | personId/unlockScope/reason | 必填，否则「请填写必填项」 |
+| ArchiveUnlockDTO | unlockScope | UnlockScopeEnum |
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 解锁必填缺失 | 10001 | 请填写必填项 | 字段级 |
+| 删除黑名单 | —（确认弹窗） | 确认删除该黑名单记录？ | 二次确认后删除 |
+
+> 实现状态：违纪/黑名单导入与批量处理、历史资料解锁导入 UI 预留逻辑待实现。
+
+---
+
+## 18. admin.system —— 系统管理（FR-SI-01 / FR-DICT-01 / FR-PM-01 / FR-CRC-01 / FR-LOG-01）
+
+### 18.1 功能逻辑与拦截边界
+
+| 子功能 | SRS | 执行步骤 | 禁止操作 / 拦截边界 |
+|--------|-----|----------|----------|
+| 指标库管理 | FR-SI-01 | 维护 `T_INDICATOR_LIB`（类别入库存 `INFO_CATEGORY` 字典编码、出参自动翻译中文；属性类型独立使用 `BASIC/EXTEND`） | 名称/类别/字段必填；select 控件须配字典类型→80001 |
+| 字典表配置 | FR-DICT-01 | 维护字典类型(编码大写英文+下划线)+字典值；删类型连带删值(同事务) | 编码格式 `[A-Z][A-Z0-9_]*` |
+| 缴费管理 | FR-PM-01 | 维护「项目类型↔收费商户」绑定 `T_MERCHANT_BIND` | 同项目类型不可重复绑定→80002 |
+| 证书规则配置 | FR-CRC-01 | 按证书类型+报考专业维护取证科目、适用级别说明和备注 `T_CERT_RULE`+`T_CERT_RULE_SUBJECT` | 通过科目数 1~10、行数一致不重复；同类型同专业不重复→80003；适用级别说明≤200、备注≤300 |
+| 操作日志查询 | FR-LOG-01 | 筛选/详情/导出 `T_BIZ_OPERATION_LOG` | 当前前端 Mock，后端按 FR 落地 |
+
+### 18.2 字段校验
+
+| 对象 | 字段 | 类型 | 必填 | 约束 |
+|------|------|------|:--:|------|
+| IndicatorLibDTO | indicatorName/category/fieldKey | String | 是 | category 传 `INFO_CATEGORY` 字典编码；否则提示缺少必填项 |
+| IndicatorLibDTO | dictType | String | 条件 | 控件=下拉时必填→80001 |
+| DictTypeDTO | dictCode | String | 是 | 正则 `[A-Z][A-Z0-9_]*`（大写英文+下划线） |
+| MerchantBindDTO | projectType/merchantId | String | 是 | 同 projectType 不可重复 |
+| CertRuleDTO | passSubjectCount | Integer | 是 | `1~10`，行数与之一致且科目不重复 |
+| CertRuleDTO | levelNote/remark | String | 否 | 适用级别说明≤200；备注≤300 |
+
+### 18.3 关键方法 —— Service（缴费绑定唯一性 + 字典连带删除）
+
+```java
+@Service
+public class MerchantBindServiceImpl implements MerchantBindService {
+    @Autowired private MerchantBindMapper bindMapper;
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void save(MerchantBindDTO dto) {
+        // 80002 同项目类型不可重复绑定
+        if (bindMapper.existsByProjectType(dto.getProjectType(), dto.getId())) {
+            throw new BusinessException(ErrorCodeEnum.MERCHANT_DUPLICATE.getCode(),
+                    "同一项目类型不能重复绑定");
+        }
+        bindMapper.saveOrUpdate(dto);
+    }
+}
+
+@Service
+public class DictConfigServiceImpl implements DictConfigService {
+    @Autowired private DictTypeMapper typeMapper;
+    @Autowired private DictValueMapper valueMapper;
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void deleteType(String typeId) {
+        // 连带删除字典值（同事务）
+        valueMapper.deleteByTypeId(typeId);
+        typeMapper.deleteById(typeId);
+    }
+}
+```
+
+### 18.4 异常场景
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 指标名称/字段缺失 | 80001 | 请填写指标名称和指标字段 | 字段级 |
+| 下拉控件未配字典类型 | 80001 | 页面控件为下拉选择框时，字典类型为必填项 | 字段级 |
+| 项目类型重复绑定 | 80002 | 同一项目类型不能重复绑定 | toast |
+| 证书规则科目数/行数/重复非法 | 80003 | 对应原文 | toast |
+| 同类型同专业重复规则 | 80003 | 同一证书类型下该报考专业已存在规则，请勿重复 | toast |
+
+> 实现状态：操作日志查询/导出当前前端为 Mock，后端按 FR-LOG-01 落地（数据由 `@OperationLog` 切面写入）。
+
+---
+
+## 19. admin.notice —— 通知公告管理（FR-NOTICE-A-01，与个人端物理隔离）
+
+### 19.1 功能逻辑与拦截边界
+
+| 子功能 | SRS | 执行步骤 | 禁止操作 / 拦截边界 |
+|--------|-----|----------|----------|
+| 公告维护 | FR-NOTICE-A-01 | 新增/编辑(标题/类型/富文本/发送对象 全部/指定用户/指定项目/附件≤5单个≤10MB)；保存草稿/发布/定时发布(须未来)；批量删除 | 标题/内容必填；定时须未来→提示；附件超限 30005 |
+| 删除 | FR-NOTICE-A-01 | 已到发布时间不可删 | 80004 |
+
+### 19.2 状态机（NoticeStatusEnum）
+
+| 状态 | code | 触发 | 禁止流转 |
+|------|------|------|----------|
+| 草稿 | DRAFT | 保存草稿 | — |
+| 定时待发布 | SCHEDULED | 定时发布(未来时间) | 已到发布时间不可删(80004) |
+| 已发布 | PUBLISHED | 立即发布/到点 | 已发布不可删 |
+
+### 19.3 关键方法 —— Controller（注意与 `/personal/notice` 隔离）
+
+```java
+@RestController
+@Api(tags = "主管端-通知公告管理")
+@RequestMapping("/admin/notice")
+public class NoticeManageController {
+
+    @Autowired private NoticeManageService noticeService;
+
+    @PostMapping("/save")
+    @ApiOperation(value = "新增/编辑公告", httpMethod = "POST")
+    public Result<String> save(@RequestBody @Valid NoticeSaveDTO dto) {
+        return ResultFactory.success(noticeService.save(dto));
+    }
+
+    @PostMapping("/delete")
+    @ApiOperation(value = "删除公告(未到发布时间)", httpMethod = "POST")
+    public Result<Void> delete(@RequestBody @Valid IdDTO dto) {
+        noticeService.delete(dto.getId()); return ResultFactory.success();
+    }
+
+    @PostMapping("/batch-delete")
+    @ApiOperation(value = "批量删除公告", httpMethod = "POST")
+    public Result<Void> batchDelete(@RequestBody @Valid IdsDTO dto) {
+        noticeService.batchDelete(dto.getIds()); return ResultFactory.success();
+    }
+}
+```
+
+### 19.4 字段校验 / 异常
+
+| 对象 | 字段 | 类型 | 必填 | 约束 |
+|------|------|------|:--:|------|
+| NoticeSaveDTO | title | String | 是 | 否则「请输入标题」 |
+| NoticeSaveDTO | content | String | 是 | 否则「请输入公告内容」 |
+| NoticeSaveDTO | targetType | String | 是 | 全部/指定用户/指定项目；指定时对象必选 |
+| NoticeSaveDTO | publishTime | Date | 条件 | 定时须未来时间 |
+
+| 场景 | 错误码 | 提示 | 处理 |
+|------|:--:|------|------|
+| 标题/内容缺失 | 10001 | 请输入标题 / 请输入公告内容 | 字段级 |
+| 指定对象未选 | 10001 | 请选择发送用户 / 请选择考试项目 | 字段级 |
+| 定时时间非未来 | 10002 | 发布时间须为未来时间 | 字段级 |
+| 附件超 5/单个>10MB | 30005 | 最多支持 5 个文件，单个文件不超过 10MB | toast |
+| 已到发布时间删除 | 80004 | 当前通知公告已到达发布时间，不允许删除 | 拦截 |
+
+---
+
+## 20. admin.system 字典表配置 —— 数据字典复用（`common.dict`，复用存量，禁止改造）★存量
+
+> **固定补充规则**：主管端「系统管理-字典表配置（FR-DICT-01）」**完全复用** `registrant-exam-main` 已实现的成熟模块 `src/main/java/com/sunnada/registrant/exam/main/common/dict`——字典查询、文本翻译、缓存逻辑全部复用，**禁止重新开发、禁止修改**。字典表 DDL 独立脚本 `exam/dict-ddl.sql`，**表结构与基础字典数据固定不变，不新增、不修改表与字段**。`registrant-exam-manage`、`mgt/mgt-ddl.sql` 完全不动。
+>
+> 本章为字典能力的**权威落地说明**，与 18.1/18.2「字典表配置」描述并存；如对字典编码约束等表述不一致，**以本章实测实现为准**（实现侧为"字典码唯一性校验"，非强制大写正则）。
+
+### 20.1 复用代码清单（只调用、不改动）
+
+| 分层 | 类 | 复用说明 |
+|------|----|---------|
+| Controller | `common.dict.controller.DictController`（`/dict`） | 字典类型与字典项的全部增删改查 + 缓存刷新/读取接口，原样复用 |
+| Service | `DictTypeService` / `DictTypeServiceImpl`、`DictValueService` / `DictValueServiceImpl`（继承 MP `ServiceImpl`） | 分页、唯一性校验、树形层级、缓存刷新逻辑原样复用 |
+| Mapper | `DictTypeMapper`、`DictValueMapper`、`DictInitMapper`（继承 `BaseMapper`） | 原样复用 |
+| Model | `DictType`、`DictValue`、`DictCatchVO`、`DictItemCacheVO`、`DictValueVO`、`Tree` | 原样复用，禁止改字段 |
+| 缓存 | `cache.DictLocalCache`（JVM 本地 + 读写锁）、`cache.DictRedisCache`（Redis Hash `DICT:{typeCode}`） | 两级缓存原样复用 |
+| 缓存同步 | `runner.DictInitRunner`（启动全量刷新）、`listener.DictPubSubTool` / `DictMessageListener`（Redis Pub/Sub 多节点广播失效） | 原样复用 |
+| 文本翻译 | `annotation.@Dict` / `@DictReapeat`、`convert.DictConvertInterceptor`、`enums.ColumnEnum`、`enums.Strategy` | 出参自动 key→value/全称翻译，业务零侵入 |
+
+### 20.2 数据表结构（`exam/dict-ddl.sql`，固定不变，禁止新增/修改字段）
+
+`T_DICT_TYPE`（字典类型）
+
+| 字段 | 类型 | NN | 说明 |
+|------|------|:--:|------|
+| ID | VARCHAR2(32) `DEFAULT SYS_GUID()` | ✓ | 主键 |
+| CODE | VARCHAR2(200) | | 字典码（唯一性由 Service 校验） |
+| TYPE | CHAR(1) | | 类型：`1` 下拉 / `2` 树形 |
+| NAME | VARCHAR2(200) | | 字典名 |
+| CREATE_TIME / UPDATE_TIME | DATE | | 创建/更新时间 |
+
+`T_DICT_VALUE`（字典项，支持树形）
+
+| 字段 | 类型 | NN | 说明 |
+|------|------|:--:|------|
+| ID | VARCHAR2(32) `DEFAULT SYS_GUID()` | ✓ | 主键 |
+| TYPE_ID | VARCHAR2(32) | ✓ | 字典类型 ID（→ `T_DICT_TYPE.ID`） |
+| PARENT_KEY | VARCHAR2(32) | ✓ | 父节点 key，根节点默认 `-1` |
+| KEY | VARCHAR2(200) | ✓ | 字典键（同类型内唯一） |
+| VALUE | VARCHAR2(200) | ✓ | 字典值（同类型内唯一） |
+| DEPTH | NUMBER(2) | | 层级（保存时按父级自动计算） |
+| SORT | NUMBER(6) | ✓ | 排序 |
+| FULL_CODE | VARCHAR2(2000) | | 全路径编号（父 `FULL_CODE` + `,` + key） |
+| FULL_NAME | VARCHAR2(200) | | 全称 |
+| MAPPING_KEY | VARCHAR2(200) | | 映射值 |
+| REMARK | VARCHAR2(2000) | | 备注 |
+| CREATE_TIME | DATE | ✓ | 创建时间 |
+| UPDATE_TIME | DATE | | 更新时间 |
+
+> 注：字典模块主键由 DB `SYS_GUID()` 生成（区别于业务表应用层 `IdGeneratorUtil.uuid()`），属存量约定，复用时不改。
+
+### 20.3 接口清单（原样复用，含存量 PUT/DELETE 例外）
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/dict/type/findDictsPage` | GET | 字典类型分页（code/name/type/keyword 过滤，PageHelper） |
+| `/dict/type` | POST | 新增字典类型（唯一性校验：重复抛「此字典码已存在!」） |
+| `/dict/type` | **PUT** | 修改字典类型（**存量已实现，保持原样**） |
+| `/dict/type` | **DELETE** | 删除字典类型（**存量**；同事务连带删除字典值 `removeByTypeIds`） |
+| `/dict/type/selectOne` | GET | 字典类型详情 |
+| `/dict/value/findDetail` | GET | 按类型 ID 查字典项（树形 `TreeUtils`） |
+| `/dict/value/detailQuery` | GET | 按 parentKey/typeId/depth 条件查字典项 |
+| `/dict/value` | POST | 新增字典项（校验 key/value 重复、算 depth/fullCode、刷新缓存） |
+| `/dict/value` | **PUT** | 修改字典项（**存量**；刷新缓存） |
+| `/dict/value` | **DELETE** | 删除字典项（**存量**；刷新缓存） |
+| `/dict/value/refresh` / `/reflashDistGet` / `/getRedis` / `/getLocal` | GET | 缓存刷新与读取 |
+
+> **「仅 GET/POST」例外说明**：`DictController` 历史接口含 `PUT`/`DELETE`，属已上线存量，**保持原样、禁止改造**；该约定仅约束**新建**业务接口（对齐概要 6.2 / 5.9.3）。
+
+### 20.4 关键逻辑（复用现状，不重写）
+
+- **字典类型唯一性**：新增时 `validateExistSameCode`，`COUNT(CODE)>0` 抛 `BusinessException("此字典码已存在!")`（String 文案重载；非分段错误码、非大写正则约束）。
+- **删除类型连带删值**：`deleteDictType` `@Transactional` 内 `removeByIds(types)` + `dictValueMapper.removeByTypeIds(ids)`，同事务保证一致。
+- **字典项唯一性**：`checkKeyValRepeat` 在同 `TYPE_ID` 下分别校验 KEY、VALUE 重复，分别抛「存在重复字典编码」「存在重复字典值」。
+- **树形层级**：根节点 `PARENT_KEY=-1`、`DEPTH=1`、`FULL_CODE=KEY`；子节点 `DEPTH=父+1`、`FULL_CODE=父FULL_CODE,KEY`。
+- **缓存写穿透**：字典项保存/修改/删除成功后调用 `reflashDist` 重建 Redis（`DICT:{typeCode}` Hash，field `VALUE_{key}` / `FULL_NAME_{key}`）并同步本地缓存；`refreshType` 经 Pub/Sub 通知其他节点失效。
+- **启动初始化**：`DictInitRunner`（`ApplicationRunner`）启动时 `DictRedisCache.refresh()` 全量重建两级缓存。
+
+### 20.5 文本翻译用法（业务侧零侵入，不改字典模块）
+
+```java
+// 出参 VO 字段：自动把存的 key 翻译成中文（由 DictConvertInterceptor 拦截 MyBatis 出参）
+public class XxxVO {
+    private String certType;          // 入库存字典 key，如 "111"
+    @Dict(typeCode = "certType", mapping = "certTypeName")
+    private transient String dummy;   // 触发翻译；实际写入 certTypeName
+    private String certTypeName;      // 翻译结果："居民身份证"
+}
+```
+
+> 说明：`@Dict(typeCode, mapping, column=VALUE, strategy=LOCAL_CACHE)` 默认走本地缓存策略；`column` 可选 `VALUE`/`FULL_NAME`。指标库（FR-SI-01）下拉控件的「字典类型」即引用 `T_DICT_TYPE.CODE`，报名指标 select 控件据此取字典项。
+
+### 20.6 字典与「联动配置禁缓存」的边界
+
+- 字典是全局基础码表，**走两级缓存**；项目配置（联动数据，DF-02）**禁止缓存、实时查库**。二者分属不同数据，**禁止把项目级联动配置写入字典缓存**。
+
+### 20.7 异常场景
+
+| 场景 | 提示（存量原文） | 处理 |
+|------|------|------|
+| 字典码重复 | 此字典码已存在! | 拦截（`BusinessException` String 文案） |
+| 字典编码重复（同类型） | 存在重复字典编码 | 拦截 |
+| 字典值重复（同类型） | 存在重复字典值 | 拦截 |
+| 字典类型 ID 为空查询 | 字典类型ID不能为空 | 参数校验拦截 |
+
+---
+
+# 附录
+
+## 附录 A. 全量异常场景总表（按错误码分段，对齐 SRS 8.3）
+
+| 错误码 | 名称 | 典型触发场景（本平台） | 前端提示方式 | 处理策略 |
+|:--:|------|------|------|------|
+| 10001 | 参数缺失 | 必填项为空（理由/原因/标题/收件信息/复核科目等） | 字段级红字 + 原文 | 拦截，不入库 |
+| 10002 | 参数格式错误 | 合格线越界、时间区间非法、理由超 2000、原因超 100、字典编码非法 | 字段级提示 | 拦截 |
+| 10003 | 枚举值非法 | 非法状态/类型 | toast | 拦截 |
+| 10401 | 未登录 | 无有效会话 | 跳登录页 | 中断 |
+| 10403 | 越权 | 个人端访问他人数据 / 端不匹配 | toast 无权限 | 拦截（@CheckLevelOwner） |
+| 20001 | 认证失败 | OAuth/CAS 失败 | 返回登录页提示 | 中断 |
+| 20002 | 身份证未匹配 | `T_USER` 无匹配 | 提示未匹配 | 拒绝登录 |
+| 30001 | 项目状态不允许 | 非定制中发布/编辑、已发布删除、状态流转违规、缴费状态不符 | toast 原文 | 拦截 |
+| 30002 | 配置锁定 | 已发布项目改 6 配置 | toast 原文 | 拦截 |
+| 30003 | 唯一性冲突 | 同项目同文件类型、科目代码、专业名重复 | toast 原文 | 拦截 |
+| 30004 | 删除受限 | 已报考科目/专业、被引用条件、默认报名表材料删除 | toast 原文 | 拦截（科目改停用） |
+| 30005 | 附件超限 | 附件 > 5 | toast | 拦截 |
+| 30006 | 发布完整性失败 | 发布项目时必填配置缺失 | toast 原文 | 拦截 |
+| 30007 | 科目时间非法 | 科目考试开始 ≥ 结束 | 字段级 | 拦截 |
+| 30008 | 专业名重复 | 同级别下报考专业名重复 | toast 原文 | 拦截 |
+| 40001 | 报考资格不符 | 增项校验四类失败 | toast 原文（1.4） | 拦截，不建草稿 |
+| 40002 | 报名前置未满足 | 未读须知/未签承诺/无签名/未验证专业 | 按钮禁用 + 提示 | 拦截 |
+| 40003 | 文件校验失败 | 照片/签名/材料/导入格式或大小越界 | toast 原文 | 拦截 |
+| 40004 | 缴费失败 | 金额不匹配/支付平台异常 | toast | 拒绝下单，记录日志 |
+| 40005 | 准考证未生成 | 无准考证数据 | toast 原文 | 提示态 |
+| 40006 | 重复报名拦截 | 同项目本人已有有效报名记录 | toast 原文 | 拦截 |
+| 50001 | 信息修改不可申请 | 类型未启用/未开放 | 入口隐藏 + 兜底 | 拦截 |
+| 50002 | 审核结论缺失 | 未选审核结论 | toast 原文 | 拦截 |
+| 50003 | 成绩已出锁定 | scorePublished 后改基本/材料业绩 | toast 原文 | 禁用保存 |
+| 60001 | 成绩无数据 | 未筛选/未发布 | 空态 | — |
+| 60002 | 复核不可申请 | 不在窗口/不允许/已申请/核查结果缺失 | toast 原文 | 拦截 |
+| 60003 | 合格线越界 | 不在 0~150 | 字段级 | 拦截 |
+| 60004 | 成绩未全部录入 | 发布前校验 | toast（含条数） | 拦截 |
+| 60005 | 复核核查结果缺失 | 登记复核结果未选核查结论 | 字段级 | 拦截 |
+| 70001 | 核查结果缺失 | 未选核查结果/环节 | 字段级 | 拦截 |
+| 70002 | 核查流程非法 | 地区无环节/分数区间非法 | toast | 拦截 |
+| 70003 | 邮寄日期非法 | 结束 ≤ 开始 | 字段级 | 拦截 |
+| 70004 | 区域退回受限 | 已生成办件且有审核记录的地区退回待启动 | toast 原文 | 拦截 |
+| 80001 | 字典/指标校验失败 | 必填缺失/下拉缺字典类型 | 字段级 | 拦截 |
+| 80002 | 重复绑定 | 项目类型重复绑定商户 | toast 原文 | 拦截 |
+| 80003 | 证书规则非法 | 科目数/行数/重复 | toast 原文 | 拦截 |
+| 80004 | 公告删除受限 | 已到发布时间 | toast 原文 | 拦截 |
+| 80005 | 公告发布时间非法 | 定时发布时间非未来 | 字段级 | 拦截 |
+| 90001 | 第三方接口异常 | 认证/支付/证照/海云天失败 | toast 稍后重试 | 降级，可重试 |
+| 90002 | 系统内部错误 | 未捕获异常 | toast 原文 | 回滚 + 记录日志 |
+
+## 附录 B. 业务包 ↔ SRS 需求 ↔ 核心场景 追溯矩阵
+
+| 章节 | 业务包 | SRS FR | 核心场景 / 状态机 | 联动 |
+|------|--------|--------|-------------------|------|
+| 1 | personal.home | FR-PH-01~06 | 资格校验拦截 | 11.1/11.6 |
+| 2 | personal.registration | FR-REG-01~08 | ★报名提交(OP-REG-01)/★缴费(OP-REG-02)；RegProgressEnum/PayOrderStatusEnum | 11.1~11.5/11.12 |
+| 3 | personal.profile | FR-PROFILE-01~03 | 资料锁定 | 11.11/11.13 |
+| 4 | personal.score | FR-SCORE-01~04 | ★复核申请(FR-SCORE-03)；ReviewStatusEnum | 11.7/11.8 |
+| 5 | personal.cert | FR-CERT-01~02 | 邮寄申请；CertStatusEnum | 11.9 |
+| 6 | personal.notice | FR-NOTICE-P-01 | — | — |
+| 7 | personal.mock | FR-MOCK-01 | 待第三方对接 | — |
+| 8 | admin.examproject | FR-EP-01~06 | ★项目管理(OP-EP-01/02)；ExamProjectStatusEnum | — |
+| 9 | admin.config.* | FR-CFG-FILES/IND/PROC/SUBJ/LM/PM-01 | 配置锁定 | 11.1~11.5 |
+| 10 | admin.reginfo | FR-RI-01~05 | 成绩已出锁定 | — |
+| 11 | admin.infomodify | FR-IMS-01/FR-IMA-01 | ★信息修改审核(OP-IMA-01)；InfoModifyStatusEnum | 11.10 |
+| 12 | admin.stat | FR-STAT-REG-01/PAY-01 | 未支付刷新 | — |
+| 13 | admin.admitticket | FR-AT-01~02 | AdmitPublishStatusEnum | 11.6 |
+| 14 | admin.score | FR-SE-01~03/FR-SR-01~02 | 成绩发布(OP-SE-01~03)；ScorePublishStatusEnum | 11.7/11.8 |
+| 15 | admin.postexamcheck | FR-PEC-S-01/Q-01 | 核查流转；CheckStatusEnum | — |
+| 16 | admin.cert | FR-CD-01/MA-01/EP-PUSH-01 | 注销重推；EcertPushStatusEnum | 11.9/11.13 |
+| 17 | admin.blacklist | FR-VIO-01/BL-01/CA-01 | 资料解锁 | 11.11 |
+| 18 | admin.system | FR-SI/DICT/PM/CRC/LOG-01 | 唯一性/连带删除 | 11.12 |
+| 19 | admin.notice | FR-NOTICE-A-01 | NoticeStatusEnum | — |
+| 20 | common.dict（复用存量） | FR-DICT-01 | 字典两级缓存 + Pub/Sub + @Dict 翻译 | 18.1 系统管理；exam/dict-ddl.sql |
+
+## 附录 C. 下游交付衔接
+
+1. **接口设计文档**（另开对话）：以本文各 Controller 片段 + 附录 A 错误码为素材，输出 164 个接口的完整契约（路径/方法/入参/出参/错误码），仅 GET/POST。
+2. **数据库详细设计文档**（另开对话）：以本文 PO 字段引用 + 0.6 状态枚举 + 0.8 双库约定为素材，输出个人端/主管端业务表 DDL/索引（独立于 `mgt/mgt-ddl.sql`）；**字典表 `T_DICT_TYPE`/`T_DICT_VALUE` 不在生成范围内**，以 `exam/dict-ddl.sql` 为准、固定不变（见第 20 章）。
+3. **编码**：直接复用 0.3 工程约定、0.5 错误码枚举、0.6 状态枚举、各模块 Service/Mapper 片段与双库 XML；字典能力直接复用 `common.dict`（第 20 章），禁止重复开发。
+
+---
+
+（本详细设计严格对齐 `spec/3.概要设计.md`、`spec/2.srs.md`、`spec/1.prd.md` 与 `spec/5.db-design.md`，不含任何新增、修改或虚构的业务功能、流程与逻辑；`registrant-exam-manage` 与 `mgt/mgt-ddl.sql` 保持原样不涉及。）

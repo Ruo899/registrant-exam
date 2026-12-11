@@ -1,0 +1,53 @@
+# 记忆 · Graylog 接入（2026-07-06）
+
+> 阶段：应用侧 Graylog GELF 接入 **已完成**；设计文档由「待接入」修正为「已接入」。
+
+## 一、现网参数
+
+| 项 | 值 |
+|----|-----|
+| Graylog Server | **4.3.15**（禁 5.x，受 MongoDB 4.2.2 约束） |
+| GELF Input | **192.168.171.44:12201**，**UDP** |
+| ES / MongoDB | ES 7.13.3 / MongoDB 4.2.2（Graylog 元数据与索引） |
+| 客户端 | `de.siegmar:logback-gelf:3.0.0`（JDK 8，禁 4.x） |
+
+## 二、代码落地清单（已完成）
+
+| 文件 | 内容 |
+|------|------|
+| `gaia-registrant-exam/pom.xml` | `logback-gelf.version=3.0.0` 版本管理 |
+| `registrant-exam/pom.xml` | 引入 logback-gelf 依赖 |
+| `application.yml` | `graylog.enabled/host/port/protocol/environment`；`logging.config=logback-custom.xml` |
+| `logback-custom.xml` | `GELF_UDP` + `ASYNC_GELF`；root 挂载 `ASYNC_GELF` + 本地文件 Appender |
+| `RegistrantExamApplication.java` | `initHostIdentity()` → `HOST_NAME`/`HOST_IP` |
+
+## 三、GELF 字段
+
+- **originHost**：`HOST_NAME`
+- **静态字段**：`_app_name`、`_env`、`_host_name`、`_host_ip`
+- **MDC**：`includeMdcData=true`，含 `traceId` 等（由过滤器/AOP 注入）
+
+## 四、降级与开关
+
+- `graylog.enabled=false`：不推 GELF，本地 CONSOLE/FILE 仍生效
+- UDP + AsyncAppender：Graylog 不可达不阻塞业务
+- 队列满：丢弃 TRACE/DEBUG/INFO，保留 WARN/ERROR
+
+## 五、文档同步（v2.4 / v1.4）
+
+| 文档 | 修订 |
+|------|------|
+| `spec/3.概要设计.md` | v2.4；§1.3/§2.3/§2.5/§8.2/附录 B「已接入」 |
+| `spec/4.详细设计.md` | v1.4；新增 §0.7.1 Graylog 日志接入 |
+| `memory/2026-06-29-概要设计阶段.md` | Graylog(待接入)→已接入 |
+
+## 六、与 FR-LOG-01 关系
+
+- Graylog：**应用日志全链路采集**（已接入）
+- `@OperationLog` AOP + `T_OPERATION_LOG`：**操作日志落库与查询**（业务待开发，前端 Mock）
+- 操作日志写入时同走 GELF 流，Graylog 可检索；DB 查询接口仍按 FR-LOG-01 单独落地
+
+## 七、运维切换备忘
+
+- TCP Input：启用 `logback-custom.xml` 中 `GELF_TCP` 块，改 `graylog.protocol=TCP`
+- 多实例：`-DHOST_NAME=xxx` 可覆盖自动探测的主机名

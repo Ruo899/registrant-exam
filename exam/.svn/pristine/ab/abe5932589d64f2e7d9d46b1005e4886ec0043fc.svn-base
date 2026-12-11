@@ -1,0 +1,91 @@
+# 记忆 · 数据库与接口设计同步阶段（2026-06-30）
+
+> 阶段：交付流水线 PRD→SRS→概要→详细→**数据库/接口(本阶段)**→编码
+> 产物：`spec/5.*`（数据库整套）+ `spec/6.*`（接口整套）同步更新
+> 触发：在「数据字典复用 common/dict」补充设计落地到概要 v2.2 / 详细 v1.2 后，回灌数据库与接口文档
+
+## 一、本轮核心结论
+
+1. `spec/5.*`、`spec/6.*` 均为**已存在的完整稿**，本轮做**同步修订**而非重写：
+   - DB：`5.db-design.md`(v1.0→v1.1)、`5.data-dict.spec.json`(v1.0→v1.1)、`5.db-ddl.sql`(v1.0→v1.1)、`5.db-dml.sql`(v1.0→v1.1)、`5.db-powerdesigner.sql`(补注)。
+   - API：`6.api.yaml`(v1.0.0→v1.1.0)、`6.api.md`(v1.0→v1.1)。
+2. **本轮唯一实质性变更主线 = 数据字典口径纠偏**：原文档把业务字典错记为「复用管理端 `T_DICT_LIST`/`T_DICT_ITEM`」，**纠正为复用 `common/dict` 模块的 `T_DICT_TYPE` + `T_DICT_VALUE`**。
+3. 存量隔离持续生效：`registrant-exam-manage`、`mgt/mgt-ddl.sql` 不涉及、不改。
+
+## 二、关键决策（务必沿用）
+
+| # | 决策 | 口径 |
+|---|------|------|
+| ① | 业务数据字典 = `common/dict` | 表 `T_DICT_TYPE`/`T_DICT_VALUE` 定义于 `exam/dict-ddl.sql`，**结构与基础数据固定不变**，不新建/不修改/不在 5.db-ddl.sql 生成范围；查询/翻译/两级缓存/Pub-Sub/@Dict 全复用，禁止重开发。 |
+| ② | mgt 字典是另一套，隔离 | 管理端 `T_DICT_LIST`/`T_DICT_ITEM` 属隔离存量，与业务字典互不影响、不使用、不写入。 |
+| ③ | 字典主键 `SYS_GUID()` | 与业务表「应用层 UUID `CHAR(36)`」约定**不同**，Oracle/达梦均支持，无需改造，勿臆造成 CHAR(36)。 |
+| ④ | 字典码/键值约束 = 唯一性 | `T_DICT_TYPE.CODE` 同库唯一；`T_DICT_VALUE.KEY/VALUE` 同类型下分别唯一；由 Service 兜底校验。**删除原 `^[A-Z_]+$` 强制大写正则的错误约束**。重复文案：「此字典码已存在!」/「字典键已存在!」/「字典值已存在!」。 |
+| ⑤ | 报名进度分层模型回灌 | data-dict 中 `RegProgressEnum` 收敛为考生可见三态 `WAIT_FILL/WAIT_PAY/SUCCESS`(SUCCESS 终态)；新增 `AdminRegProgressEnum`(SUCCESS/ARRANGED)，**ARRANGED 为派生态**=`T_REG.PROGRESS=SUCCESS` 且 `T_REG.ADMIT_TICKET='1'`，**不新增列**，考生端恒显示「报名成功」。 |
+| ⑥ | 字典数据源接口走 `/dict/**` | `common.dict.DictController` 既有实现，**含 PUT/DELETE 属存量保留，不适用「仅 GET/POST」约束**（该约束仅面向新增接口）。 |
+| ⑦ | db-dml 不再初始化字典 | 删除原写入 mgt 字典表的全部 INSERT；字典基础数据以 `exam/dict-ddl.sql` 为准。 |
+
+## 三、各文件落地明细
+
+### `spec/5.data-dict.spec.json`（v1.1）
+- 头部 version/date/source 更新（加入 `exam/dict-ddl.sql`）。
+- `RegProgressEnum` 改三态 + 新增 `AdminRegProgressEnum`(派生态说明)。
+- 新增顶层 `dictionaryReuse` 对象：module 路径、ddl=exam/dict-ddl.sql、policy、两表字段清单、与 mgt 隔离说明。
+- `dictTypes[].storage` 全部由「复用 mgt T_DICT_LIST/T_DICT_ITEM」改为「复用 common/dict：T_DICT_TYPE+T_DICT_VALUE(exam/dict-ddl.sql，固定)」。
+- `valueRanges` 字典码约束改为唯一性（删除大写正则）。
+
+### `spec/5.db-design.md`（v1.1）
+- 文档控制：上游加 `exam/dict-ddl.sql`；业务表数量口径补「不含复用字典表 2 张」；加 v1.1 修订要点。
+- §1.4 字典复用条目改写为 common/dict；新增 **§1.5「数据字典表（复用 common/dict）」**：T_DICT_TYPE/T_DICT_VALUE 完整字段表 + 复用约束 4 条。
+- §5 关系图追加「数据字典(复用)」块；§6 数据字典引用条目纠正；§7 一致性校验拆分为「存量隔离」+「数据字典复用」两行；§8 执行顺序加 exam/dict-ddl.sql 前置、db-dml 不含字典。
+
+### `spec/5.db-ddl.sql`（v1.1）
+- 头部「字典数据」注释纠正为 common/dict；执行说明加 exam/dict-ddl.sql 前置。
+- 脚本末尾新增**【复用参考·勿执行】**注释版 `T_DICT_TYPE`/`T_DICT_VALUE` CREATE（以 exam/dict-ddl.sql 为准）；结束注释口径同步。
+
+### `spec/5.db-dml.sql`（v1.1）
+- 头部依赖/字典口径纠正。
+- **删除原「一、字典清单 / 二、字典明细」对 mgt 表的全部 INSERT**，替换为「一、数据字典（复用 common/dict，本脚本不初始化）」说明块。
+- 后续小节重编号（三→二商户、四→三指标库、五→四机考）；footer 备注纠正。
+- 指标库 INSERT 保留，DICT_TYPE 列注明对应 `T_DICT_TYPE.CODE`。
+
+### `spec/5.db-powerdesigner.sql`
+- §四追加：T_DICT_TYPE/T_DICT_VALUE 复用，建议单独逆向 exam/dict-ddl.sql 并以 External Shortcut 引用，不重建。
+
+### `spec/6.api.yaml`（v1.1.0）
+- info.description 增第 8 条「数据字典复用」；新增 tag「公共-数据字典数据源」。
+- `/admin/dict/type/save` 描述纠正（删除大写正则，改唯一性）。
+- 新增 `/dict/**` 路径组（基于真实 `DictController`）：`/dict/type/findDictsPage`、`/dict/type/selectOne`、`/dict/type`(POST/PUT/DELETE)、`/dict/value/findDetail`(下拉数据源)、`/dict/value/detailQuery`(树形数据源)、`/dict/value`(POST/PUT/DELETE)、`/dict/value/reflashDistGet`、`/dict/value/refresh`。
+- components 四个 schema（DictTypeVO/SaveDTO、DictItemVO/SaveDTO）对齐真实模型（补 key/parentKey/depth/fullCode/fullName/mappingKey；删 SaveDTO 的 `^[A-Z_]+$` pattern）。
+
+### `spec/6.api.md`（v1.1）
+- 头部 version/总数/上游更新 + v1.1 要点。
+- 模块总览新增第 20 行「公共-数据字典数据源 `/dict/**`」。
+- §3.18 字典 6 行补复用说明 + 纠正大写正则；新增 **§3.20「公共-数据字典数据源」**（14 个 `/dict/**` 接口表，标注 PUT/DELETE 存量、findDetail/detailQuery 为数据源）。
+- §6 数据字典：`RegProgressEnum` 行拆为考生可见三态 + AdminRegProgressEnum 派生行；字典类型说明改 common/dict。
+- 顺带纠正 SRS 章节引用：错误码 6.3→8.3、统一返回 6.1→8.1、前端提示 6.4→8.4。
+
+## 四、真实 DictController 端点（`/dict`，复用基准）
+
+```
+GET    /dict/type/findDictsPage     分页查字典类型
+POST   /dict/type                   新增(CODE 唯一)
+PUT    /dict/type                   修改(存量)
+DELETE /dict/type?ids=              删除+连带删值+刷缓存(存量)
+GET    /dict/type/selectOne?id=     单个
+GET    /dict/value/findDetail?typeId=    字典项明细(缓存)★下拉数据源
+RM     /dict/value/detailQuery           子节点查询★树形/三级联动数据源
+POST   /dict/value                  新增(KEY/VALUE 同类型唯一)
+PUT    /dict/value                  修改(存量)
+DELETE /dict/value?ids=&code=       删除+按 code 刷缓存(存量)
+RM     /dict/value/refresh?code=    刷新缓存
+RM     /dict/value/reflashDistGet?code=  刷新并取
+RM     /dict/value/getRedis|getLocal?code=  缓存诊断
+```
+（@RequestMapping("/dict")；两级缓存：DictLocalCache + DictRedisCache；DictPubSubTool 多节点同步；@Dict + DictConvertInterceptor 自动翻译）
+
+## 五、遗留 / 待确认
+
+1. `5.data-dict.spec.json` / `6.api.yaml` 的语法校验未跑通（本机 python/yaml 执行被中断），下次可用编辑器或 `npx`/在线校验快速确认 JSON/YAML 合法性。
+2. ID_CARD_TYPE 等具体字典 code（如 certType=111/414/516/511）以 `exam/dict-ddl.sql` 实际基础数据为准，data-dict 中所列为参考节选。
+3. api.md 附录 A「联动」列仍为旧 9.x 编号（与详细设计已迁 11.x 不一致），属本轮未触及项，如需全局对齐可后续单独处理。
+4. 下一阶段：进入编码，Mapper XML 双库回归；字典调用一律走 `common/dict`，严禁新建字典表或重复实现。

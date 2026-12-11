@@ -1,0 +1,657 @@
+{
+  "$schema": "https://spec-kit.dev/schemas/data-dict.schema.json",
+  "specName": "data-dict",
+  "platform": "福建省建设执业资格考试报名综合服务平台",
+  "version": "1.2",
+  "date": "2026-07-06",
+  "source": ["spec/2.srs.md", "spec/3.概要设计.md", "spec/4.详细设计.md", "spec/5.db-design.md", "spec/5.db-ddl.sql", "exam/dict-ddl.sql", "mgt/mgt-ddl.sql"],
+  "description": "数据字典：业务状态枚举 / 类型枚举 / 数据字典类型 / 字段编码约定。枚举 code 入库(对应DDL VARCHAR2/CHAR字段)，desc 用于前端展示。v1.1：① 数据字典(SEX/NATION/证件类型/项目类型/层级/公告类型/科目性质/地区等)统一改为复用 common/dict 模块的 T_DICT_TYPE + T_DICT_VALUE(exam/dict-ddl.sql，固定不变)，不再写入管理端 T_DICT_LIST/T_DICT_ITEM；② 报名进度枚举修正为考生可见三态(WAIT_FILL/WAIT_PAY/SUCCESS，SUCCESS 终态)，已编排为主管端考务派生态；③ 字典类型编码约束修正为唯一性校验(非强制大写正则，对齐 common/dict 实现)。v1.2：人员主体重构 —— T_USER 仅登录鉴权(与数字身份平台登录用户1:1，T_USER.ID 不作业务考生id)，新增 T_PERSON 考生业务主表(合并原 T_PERSON_PROFILE)，T_PERSON.ID=业务考生id/申请人id，T_PERSON.USER_ID→T_USER.ID(1:1)，全部业务表原 USER_ID 字段统一改为 PERSON_ID(→T_PERSON.ID)，详见 personEntityModel。",
+  "personEntityModel": {
+    "policy": "T_USER 仅用于登录鉴权，业务侧不作为考生id/申请人id；业务考生统一以 T_PERSON.ID 为主键关联。",
+    "tables": {
+      "T_USER": "登录账号表(复用 mgt/mgt-ddl.sql，不可改)，与福建省数字身份管理服务平台登录用户 1:1；T_USER.ID 仅登录鉴权。",
+      "T_PERSON": "考生业务主表(新增，合并原 T_PERSON_PROFILE)：身份基础信息+可编辑信息(SEX/NATION/EMAIL/AREA_CODE/ADDRESS)+照片/签名/锁定标志/老考生。T_PERSON.ID=业务考生id/申请人id。",
+      "T_PERSON_PROFILE": "已废弃：其字段合并进 T_PERSON，不再单独建表。"
+    },
+    "relations": {
+      "T_PERSON.USER_ID -> T_USER.ID": "1:1，仅登录映射，唯一约束 UK_PERSON_USER",
+      "业务表.PERSON_ID -> T_PERSON.ID": "N:1，覆盖 T_REG/T_PAY_ORDER/T_INFO_MODIFY_APPLY/T_ADMIT_TICKET/T_SCORE/T_SCORE_REVIEW/T_CHECK_RECORD/T_CERT_DATA/T_CERT_MAIL/T_ECERT_PUSH/T_VIOLATION/T_BLACKLIST/T_ARCHIVE_UNLOCK/T_NOTICE_READ"
+    }
+  },
+  "conventions": {
+    "tablePrefix": "T_",
+    "namingCase": "UPPER_SNAKE_CASE",
+    "primaryKey": "CHAR(36) UUID(应用层生成)",
+    "boolean": "CHAR(1): '1'=是 / '0'=否",
+    "datetime": "DATE (默认 SYSDATE)",
+    "money": "NUMBER(10,2)",
+    "score": "NUMBER(5,1) (0~150)",
+    "richText": "CLOB",
+    "chineseText": "NVARCHAR2",
+    "codeText": "VARCHAR2",
+    "compatibleDB": ["Oracle 12c", "达梦 DM8"]
+  },
+
+  "statusEnums": [
+    {
+      "enumName": "ExamProjectStatusEnum",
+      "cnName": "考试项目状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.examproject.enums",
+      "column": "T_EXAM_PROJECT.STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-EP-04 / DR-EXAM-PROJECT",
+      "items": [
+        {"code": "CUSTOMIZING", "desc": "定制中", "note": "新建默认；可编辑基本信息与6项配置"},
+        {"code": "PUBLISHED", "desc": "已发布", "note": "锁定6配置Tab；个人端可报名；不可删除；目标态不可手动选已发布"},
+        {"code": "REG_FINISHED", "desc": "报名结束", "note": ""},
+        {"code": "POST_CHECKING", "desc": "考后核查中", "note": ""},
+        {"code": "CHECK_FINISHED", "desc": "核查完成", "note": ""},
+        {"code": "CLOSED", "desc": "已关闭", "note": "终态"}
+      ],
+      "transitions": [
+        {"from": "CUSTOMIZING", "to": ["PUBLISHED", "CLOSED"]},
+        {"from": "PUBLISHED", "to": ["REG_FINISHED", "CLOSED"]},
+        {"from": "REG_FINISHED", "to": ["POST_CHECKING", "CLOSED"]},
+        {"from": "POST_CHECKING", "to": ["CHECK_FINISHED", "CLOSED"]},
+        {"from": "CHECK_FINISHED", "to": ["CLOSED"]},
+        {"from": "CLOSED", "to": []}
+      ]
+    },
+    {
+      "enumName": "RegProgressEnum",
+      "cnName": "报名进度(考生可见, SM-01)",
+      "javaPackage": "com.sunnada.registrant.exam.main.personal.registration.enums",
+      "column": "T_REG.PROGRESS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "DR-REG / DF-03 / SM-01",
+      "note": "考生可见仅三态，SUCCESS 为终态；考生端不再向后暴露后续状态",
+      "items": [
+        {"code": "WAIT_FILL", "desc": "待填写", "note": "创建报名记录默认态"},
+        {"code": "WAIT_PAY", "desc": "待缴费", "note": "提交报名(OP-REG-01)后"},
+        {"code": "SUCCESS", "desc": "报名成功", "note": "支付成功(OP-REG-02)后；终态"}
+      ],
+      "transitions": [
+        {"from": "WAIT_FILL", "to": ["WAIT_PAY"]},
+        {"from": "WAIT_PAY", "to": ["SUCCESS"], "note": "禁止 WAIT_PAY 回滚自身以外；支付失败保持WAIT_PAY"},
+        {"from": "SUCCESS", "to": [], "forbidden": ["WAIT_PAY"], "note": "终态，禁止回滚"}
+      ]
+    },
+    {
+      "enumName": "AdminRegProgressEnum",
+      "cnName": "报名进度(主管端考务视角, SM-01c)",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.reginfo.enums",
+      "column": "派生：T_REG.PROGRESS=SUCCESS 且 T_REG.ADMIT_TICKET='1' → ARRANGED",
+      "columnType": "VARCHAR2(20)（派生展示，不新增列）",
+      "srs": "SM-01c / FR-RI-01",
+      "note": "ARRANGED 由准考证导入(ADMIT_TICKET='1')触发；考生端 PROGRESS 恒为 SUCCESS、对外文案恒『报名成功』；ARRANGED 后禁止基本信息/材料业绩修改、替换专业",
+      "items": [
+        {"code": "SUCCESS", "desc": "报名成功"},
+        {"code": "ARRANGED", "desc": "已编排", "note": "考生端仍显示报名成功"}
+      ]
+    },
+    {
+      "enumName": "InfoModifyStatusEnum",
+      "cnName": "信息修改申请状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.infomodify.enums",
+      "column": "T_INFO_MODIFY_APPLY.STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-IMA-01 / OP-IMA-01",
+      "items": [
+        {"code": "UNAUDITED", "desc": "未审核", "note": "人工审核类型提交默认态"},
+        {"code": "PASS", "desc": "审核通过", "note": "仅PASS/NO_NEED字段回写报名信息(DF-04)"},
+        {"code": "REJECT", "desc": "审核不通过", "note": ""},
+        {"code": "NO_NEED", "desc": "无需审核", "note": "自动审核类型提交即此态"}
+      ]
+    },
+    {
+      "enumName": "FieldAuditConclusionEnum",
+      "cnName": "信息修改字段审核结论",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.infomodify.enums",
+      "column": "T_INFO_MODIFY_FIELD.CONCLUSION",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-IMA-01",
+      "items": [
+        {"code": "PASS", "desc": "通过", "note": "回写报名信息"},
+        {"code": "REJECT", "desc": "不通过", "note": "不回写"},
+        {"code": "NO_NEED", "desc": "无需审核", "note": "自动审核字段；回写报名信息"}
+      ]
+    },
+    {
+      "enumName": "ScorePublishStatusEnum",
+      "cnName": "成绩发布状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.score.enums",
+      "column": "T_SCORE.PUBLISH_STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-SE-03 / DF-05",
+      "items": [
+        {"code": "UNPUBLISHED", "desc": "未发布", "note": "默认；个人端不可查"},
+        {"code": "PUBLISHED", "desc": "已发布", "note": "全部录入后发布；个人端可查"},
+        {"code": "CANCELLED", "desc": "已取消", "note": "保留原始记录不物理删除；取消原因必填"}
+      ],
+      "transitions": [
+        {"from": "UNPUBLISHED", "to": ["PUBLISHED", "CANCELLED"]},
+        {"from": "PUBLISHED", "to": ["UNPUBLISHED", "CANCELLED"]},
+        {"from": "CANCELLED", "to": []}
+      ]
+    },
+    {
+      "enumName": "ReviewStatusEnum",
+      "cnName": "成绩复核处理状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.score.enums",
+      "column": "T_SCORE_REVIEW.REVIEW_STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-SR-02",
+      "items": [
+        {"code": "PENDING", "desc": "未处理", "note": "考生申请默认态"},
+        {"code": "PROCESSED", "desc": "已处理", "note": "登记并发布复核结果后"}
+      ]
+    },
+    {
+      "enumName": "ReviewConclusionEnum",
+      "cnName": "复核核查结论",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.score.enums",
+      "column": "T_SCORE_REVIEW.CONCLUSION",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-SR-02",
+      "items": [
+        {"code": "SCORE_CORRECT", "desc": "成绩无误"},
+        {"code": "SCORE_WRONG", "desc": "成绩有误"}
+      ]
+    },
+    {
+      "enumName": "CheckStepEnum",
+      "cnName": "考后核查环节",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.postexamcheck.enums",
+      "column": "T_CHECK_STEP_FLOW.STEP_CODE / T_CHECK_RECORD.CURRENT_STEP",
+      "columnType": "VARCHAR2(30)",
+      "srs": "FR-PEC-Q-01 / OP-PEC-01",
+      "items": [
+        {"code": "WAIT_CONSTRUCTION", "desc": "待建设局审核"},
+        {"code": "WAIT_HRSS", "desc": "待人社局审核"},
+        {"code": "WAIT_COMMITTEE", "desc": "待资格审查委员会复审"},
+        {"code": "WAIT_ONSITE", "desc": "待现场核查"},
+        {"code": "PASSED", "desc": "资格核查通过"},
+        {"code": "REJECTED", "desc": "核查不通过"},
+        {"code": "RETURN_FIX", "desc": "退回补正"}
+      ]
+    },
+    {
+      "enumName": "CheckResultEnum",
+      "cnName": "核查环节审核结果",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.postexamcheck.enums",
+      "column": "T_CHECK_RECORD.AUDIT_RESULT",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-PEC-Q-01",
+      "items": [
+        {"code": "PASS", "desc": "通过"},
+        {"code": "REJECT", "desc": "不通过"},
+        {"code": "RETURN", "desc": "退回补正"}
+      ]
+    },
+    {
+      "enumName": "CheckStatusEnum",
+      "cnName": "核查办件状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.postexamcheck.enums",
+      "column": "T_CHECK_RECORD.CHECK_STATUS",
+      "columnType": "VARCHAR2(30)",
+      "srs": "FR-PEC-Q-01",
+      "note": "取值为环节code(进行中)或 PASSED/REJECTED/RETURN_FIX(终态)，复用 CheckStepEnum"
+    },
+    {
+      "enumName": "AdmitPublishStatusEnum",
+      "cnName": "准考证发布状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.admitticket.enums",
+      "column": "T_ADMIT_PUBLISH.PUBLISH_STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-AT-02",
+      "items": [
+        {"code": "UNPUBLISHED", "desc": "未发布"},
+        {"code": "PUBLISHED", "desc": "已发布", "note": "仅打印时间范围内个人端显示下载入口"}
+      ]
+    },
+    {
+      "enumName": "CertStatusEnum",
+      "cnName": "证书数据状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.cert.enums",
+      "column": "T_CERT_DATA.STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-CD-01 / DF-09",
+      "items": [
+        {"code": "CAN_APPLY", "desc": "可申请", "note": "+在邮寄区间内→个人端可提交邮寄"},
+        {"code": "APPLIED", "desc": "已申请"},
+        {"code": "CANNOT_APPLY", "desc": "不可申请", "note": "个人端过滤不展示"}
+      ]
+    },
+    {
+      "enumName": "MailStatusEnum",
+      "cnName": "邮寄申请状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.personal.cert.enums",
+      "column": "T_CERT_MAIL.MAIL_STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-CERT-02 / OP-CERT-01",
+      "items": [
+        {"code": "NOT_APPLIED", "desc": "未申请"},
+        {"code": "APPLIED", "desc": "已申请"}
+      ]
+    },
+    {
+      "enumName": "EcertPushStatusEnum",
+      "cnName": "电子证照推送状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.cert.enums",
+      "column": "T_ECERT_PUSH.PUSH_STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-EP-PUSH-01 / DF-08",
+      "items": [
+        {"code": "NOT_PUSHED", "desc": "未推送"},
+        {"code": "PUSH_SUCCESS", "desc": "推送成功"},
+        {"code": "PUSH_FAIL", "desc": "推送失败", "note": "未上传头像可致失败"},
+        {"code": "STOCK_WAIT", "desc": "存量待推送", "note": "2014及之前历史数据"}
+      ]
+    },
+    {
+      "enumName": "EcertCertStatusEnum",
+      "cnName": "电子证照证书状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.cert.enums",
+      "column": "T_ECERT_PUSH.CERT_STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-EP-PUSH-01",
+      "items": [
+        {"code": "VALID", "desc": "有效"},
+        {"code": "CANCELLED", "desc": "注销", "note": "注销后推送状态恢复未推送并纳入定时重推"}
+      ]
+    },
+    {
+      "enumName": "ViolationStatusEnum",
+      "cnName": "违纪处理状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.blacklist.enums",
+      "column": "T_VIOLATION.STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-VIO-01",
+      "items": [
+        {"code": "UNPROCESSED", "desc": "未处理"},
+        {"code": "PROCESSED", "desc": "已处理"}
+      ]
+    },
+    {
+      "enumName": "NoticeStatusEnum",
+      "cnName": "通知公告状态",
+      "javaPackage": "com.sunnada.registrant.exam.main.admin.notice.enums",
+      "column": "T_NOTICE.STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-NOTICE-A-01",
+      "items": [
+        {"code": "DRAFT", "desc": "草稿"},
+        {"code": "PUBLISHED", "desc": "已发布", "note": "已到发布时间不可删(80004)"},
+        {"code": "SCHEDULED", "desc": "定时发布", "note": "发布时间须为未来"}
+      ]
+    }
+  ],
+
+  "typeEnums": [
+    {
+      "enumName": "FileTypeEnum",
+      "cnName": "考试文件类型",
+      "column": "T_EXAM_FILE.FILE_TYPE",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-CFG-FILES-01",
+      "items": [
+        {"code": "NOTICE", "desc": "须知"},
+        {"code": "COMMITMENT", "desc": "承诺书"}
+      ]
+    },
+    {
+      "enumName": "LevelTypeEnum",
+      "cnName": "考试级别类型",
+      "column": "T_EXAM_LEVEL.LEVEL_TYPE",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-CFG-LM-01",
+      "items": [
+        {"code": "FULL", "desc": "考全科", "note": "仅其可设成绩滚动年限；不设报考条件下拉"},
+        {"code": "EXEMPT_ONE", "desc": "免一科"},
+        {"code": "EXEMPT_TWO", "desc": "免两科"},
+        {"code": "ADDITIONAL", "desc": "增项"}
+      ]
+    },
+    {
+      "enumName": "IndicatorControlTypeEnum",
+      "cnName": "指标控件类型",
+      "column": "T_INDICATOR_LIB.CONTROL_TYPE / T_PROJECT_INDICATOR.CONTROL_TYPE",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-SI-01 / FR-CFG-IND-01",
+      "items": [
+        {"code": "input", "desc": "文本输入框"},
+        {"code": "radio", "desc": "单选"},
+        {"code": "select", "desc": "下拉选择", "note": "须配置 DICT_TYPE"},
+        {"code": "date", "desc": "日期选择"}
+      ]
+    },
+    {
+      "enumName": "IndicatorAttrTypeEnum",
+      "cnName": "指标属性类型",
+      "column": "T_INDICATOR_LIB.ATTR_TYPE",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-SI-01",
+      "items": [
+        {"code": "BASIC", "desc": "基本属性"},
+        {"code": "EXTEND", "desc": "扩展属性"}
+      ]
+    },
+    {
+      "enumName": "RegProcessActivityEnum",
+      "cnName": "报名流程活动(7固定)",
+      "column": "T_REG_PROCESS.ACTIVITY_CODE",
+      "columnType": "VARCHAR2(30)",
+      "srs": "FR-CFG-PROC-01",
+      "items": [
+        {"code": "NOTICE", "desc": "报考简章", "sort": 0},
+        {"code": "COMMITMENT", "desc": "考生承诺", "sort": 1},
+        {"code": "FILL_INFO", "desc": "填写报考信息", "sort": 2},
+        {"code": "PROOF_MATERIAL", "desc": "上传证明材料", "sort": 3},
+        {"code": "CONFIRM", "desc": "信息确认", "sort": 4},
+        {"code": "PAY", "desc": "缴费", "sort": 5},
+        {"code": "COMPLETE", "desc": "报考完成", "sort": 6}
+      ]
+    },
+    {
+      "enumName": "MaterialGenerateTypeEnum",
+      "cnName": "证明材料生成方式",
+      "column": "T_PROOF_MATERIAL.GENERATE_TYPE",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-CFG-PM-01",
+      "items": [
+        {"code": "UPLOAD", "desc": "考生上传"},
+        {"code": "SYSTEM", "desc": "系统生成", "note": "报名申请表固定系统生成且不可删"}
+      ]
+    },
+    {
+      "enumName": "CandidateTypeEnum",
+      "cnName": "考生类型",
+      "column": "T_REG.CANDIDATE_TYPE",
+      "columnType": "VARCHAR2(10)",
+      "srs": "DR-REG",
+      "items": [
+        {"code": "NEW", "desc": "新考生"},
+        {"code": "OLD", "desc": "老考生", "note": "历史资料默认锁定"}
+      ]
+    },
+    {
+      "enumName": "PayOrderStatusEnum",
+      "cnName": "缴费订单状态",
+      "column": "T_PAY_ORDER.ORDER_STATUS",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-STAT-PAY-01",
+      "items": [
+        {"code": "UNPAID", "desc": "未支付", "note": "列表排序最前"},
+        {"code": "PAID", "desc": "已缴费"},
+        {"code": "DUPLICATE", "desc": "重复缴费", "note": "同一报名待缴费订单维度判重"},
+        {"code": "CLOSED", "desc": "已关闭"}
+      ]
+    },
+    {
+      "enumName": "ViolationTypeEnum",
+      "cnName": "违纪类型",
+      "column": "T_VIOLATION.VIOLATION_TYPE",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-VIO-01",
+      "items": [
+        {"code": "CHEAT", "desc": "考试作弊"},
+        {"code": "FAKE_CERT", "desc": "持假证考试"},
+        {"code": "IMPERSONATE", "desc": "代考"},
+        {"code": "FAKE_EDU", "desc": "虚假学历", "note": "供考后核查标注(FAKE_EDU_FLAG)"}
+      ]
+    },
+    {
+      "enumName": "UnlockScopeEnum",
+      "cnName": "历史资料解锁范围",
+      "column": "T_ARCHIVE_UNLOCK.UNLOCK_SCOPE",
+      "columnType": "VARCHAR2(100)",
+      "srs": "FR-CA-01 / DF-11",
+      "items": [
+        {"code": "PHOTO", "desc": "个人照片"},
+        {"code": "SIGNATURE", "desc": "手写签名"},
+        {"code": "BASE_INFO", "desc": "基础信息"}
+      ]
+    },
+    {
+      "enumName": "UnlockOperationEnum",
+      "cnName": "解锁操作类型",
+      "column": "T_ARCHIVE_UNLOCK.OPERATION",
+      "columnType": "VARCHAR2(20)",
+      "srs": "OP-CA-01",
+      "items": [
+        {"code": "UNLOCK", "desc": "解除锁定"},
+        {"code": "RELOCK", "desc": "恢复锁定"}
+      ]
+    },
+    {
+      "enumName": "CheckScopeEnum",
+      "cnName": "考后核查范围",
+      "column": "T_CHECK_PROJECT.CHECK_SCOPE",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-PEC-S-01",
+      "items": [
+        {"code": "ALL", "desc": "全部"},
+        {"code": "QUALIFIED", "desc": "合格"},
+        {"code": "UNQUALIFIED", "desc": "不合格"},
+        {"code": "CUSTOM", "desc": "自定义分数区间", "note": "最低分≤最高分"}
+      ]
+    },
+    {
+      "enumName": "NoticeTargetTypeEnum",
+      "cnName": "公告发送对象类型",
+      "column": "T_NOTICE.TARGET_TYPE",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-NOTICE-A-01",
+      "items": [
+        {"code": "ALL_USER", "desc": "全部用户"},
+        {"code": "SPEC_USER", "desc": "指定用户"},
+        {"code": "SPEC_PROJECT", "desc": "指定项目"}
+      ]
+    },
+    {
+      "enumName": "NoticeTargetKindEnum",
+      "cnName": "公告对象明细类型",
+      "column": "T_NOTICE_TARGET.TARGET_KIND",
+      "columnType": "VARCHAR2(20)",
+      "srs": "FR-NOTICE-A-01",
+      "items": [
+        {"code": "USER", "desc": "用户"},
+        {"code": "PROJECT", "desc": "项目"}
+      ]
+    },
+    {
+      "enumName": "BizAttachmentTypeEnum",
+      "cnName": "业务附件类型",
+      "column": "T_BIZ_ATTACHMENT.BIZ_TYPE",
+      "columnType": "VARCHAR2(30)",
+      "srs": "通用",
+      "items": [
+        {"code": "EXAM_FILE", "desc": "考试文件附件", "note": "≤5个/单个≤10MB"},
+        {"code": "NOTICE", "desc": "通知公告附件", "note": "≤5个/单个≤10MB"},
+        {"code": "REG_MATERIAL", "desc": "报名证明材料文件", "note": "份数1~20/单个1~50MB"}
+      ]
+    },
+    {
+      "enumName": "MockExamTypeEnum",
+      "cnName": "机考模拟类型",
+      "column": "T_MOCK_EXAM_ENTRY.EXAM_TYPE",
+      "columnType": "VARCHAR2(50)",
+      "srs": "FR-MOCK-01",
+      "items": [
+        {"code": "ERJZ", "desc": "二级建造师"},
+        {"code": "ERZJ", "desc": "二级造价工程师"}
+      ]
+    }
+  ],
+
+  "dictionaryReuse": {
+    "module": "registrant-exam-main/src/main/java/com/sunnada/registrant/exam/main/common/dict",
+    "ddl": "exam/dict-ddl.sql",
+    "policy": "数据字典能力完全复用 common/dict 已实现模块(查询/文本翻译/两级缓存/Pub-Sub 同步/@Dict 注解翻译)，禁止重新开发；字典表结构与基础字典数据固定不变，不新增/不修改表与字段",
+    "tables": [
+      {
+        "table": "T_DICT_TYPE",
+        "cnName": "字典类型",
+        "pk": "ID VARCHAR2(32) DEFAULT SYS_GUID()",
+        "columns": [
+          {"name": "CODE", "type": "VARCHAR2(200)", "desc": "字典码(唯一性由 Service 校验，重复抛『此字典码已存在!』)"},
+          {"name": "TYPE", "type": "CHAR(1)", "desc": "类型：1 下拉 / 2 树形"},
+          {"name": "NAME", "type": "VARCHAR2(200)", "desc": "字典名"},
+          {"name": "CREATE_TIME/UPDATE_TIME", "type": "DATE", "desc": "创建/更新时间"}
+        ]
+      },
+      {
+        "table": "T_DICT_VALUE",
+        "cnName": "字典项(支持树形)",
+        "pk": "ID VARCHAR2(32) DEFAULT SYS_GUID()",
+        "columns": [
+          {"name": "TYPE_ID", "type": "VARCHAR2(32)", "desc": "字典类型ID"},
+          {"name": "PARENT_KEY", "type": "VARCHAR2(32)", "desc": "父节点key，根=-1"},
+          {"name": "KEY", "type": "VARCHAR2(200)", "desc": "字典键(同类型唯一)"},
+          {"name": "VALUE", "type": "VARCHAR2(200)", "desc": "字典值(同类型唯一)"},
+          {"name": "DEPTH", "type": "NUMBER(2)", "desc": "层级"},
+          {"name": "SORT", "type": "NUMBER(6)", "desc": "排序"},
+          {"name": "FULL_CODE", "type": "VARCHAR2(2000)", "desc": "全路径编号"},
+          {"name": "FULL_NAME", "type": "VARCHAR2(200)", "desc": "全称"},
+          {"name": "MAPPING_KEY", "type": "VARCHAR2(200)", "desc": "映射值"},
+          {"name": "REMARK", "type": "VARCHAR2(2000)", "desc": "备注"},
+          {"name": "CREATE_TIME/UPDATE_TIME", "type": "DATE", "desc": "创建/更新时间"}
+        ]
+      }
+    ],
+    "note": "管理端 registrant-exam-manage 自有 T_DICT_LIST/T_DICT_ITEM 属隔离存量，与本业务字典无关、互不影响"
+  },
+
+  "dictTypes": [
+    {
+      "type": "SEX",
+      "cnName": "性别",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql，固定)",
+      "items": [
+        {"code": "1", "value": "男"},
+        {"code": "2", "value": "女"}
+      ]
+    },
+    {
+      "type": "NATION",
+      "cnName": "民族",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql，固定)",
+      "items": [
+        {"code": "01", "value": "汉族"},
+        {"code": "02", "value": "蒙古族"},
+        {"code": "03", "value": "回族"},
+        {"code": "04", "value": "藏族"},
+        {"code": "note", "value": "完整56个民族见 exam/dict-ddl.sql 基础数据(固定)"}
+      ]
+    },
+    {
+      "type": "ID_CARD_TYPE",
+      "cnName": "证件类型",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql；对应 T_USER.USER_IDCARD_TYPE)",
+      "items": [
+        {"code": "111", "value": "居民身份证"},
+        {"code": "414", "value": "普通护照"},
+        {"code": "516", "value": "港澳居民来往内地通行证"},
+        {"code": "511", "value": "台湾居民来往大陆通行证"},
+        {"code": "note", "value": "证件类型 code 以 exam/dict-ddl.sql 基础数据(certType)为准，固定不变"}
+      ]
+    },
+    {
+      "type": "EDU_LEVEL",
+      "cnName": "学历类型",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql；报名信息的最高学历字段使用字典键入库、字典值展示)",
+      "items": [
+        {"code": "DOCTOR", "value": "博士"},
+        {"code": "MASTER_ABOVE", "value": "硕研以上"},
+        {"code": "BACHELOR", "value": "大学本科"},
+        {"code": "ASSOCIATE", "value": "大学专科"},
+        {"code": "TECHNICAL_SECONDARY", "value": "中专"},
+        {"code": "VOCATIONAL_HIGH", "value": "职高"},
+        {"code": "TECHNICIAN_INTERMEDIATE", "value": "技工（中级工班）"},
+        {"code": "TECHNICIAN_SENIOR", "value": "技工（高级工班）"},
+        {"code": "TECHNICIAN_PREPARATORY", "value": "技工（预备技师班、技师班）"},
+        {"code": "HIGH_SCHOOL", "value": "高中"},
+        {"code": "JUNIOR_HIGH", "value": "初中"},
+        {"code": "TEMPORARY_LICENSE", "value": "使用福建省二级建造师临时执业证书报考"},
+        {"code": "OTHER", "value": "其他"}
+      ]
+    },
+    {
+      "type": "PROJECT_TYPE",
+      "cnName": "项目类型",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql；决定收费商户/考试代码自动关联)。MAPPING_KEY 为考试科目代码前缀；基础项目键与 CERT_TYPE 同键，增项项目去除 _ADDITIONAL 后映射基础证书类型。",
+      "items": [
+        {"code": "ERZJ", "value": "二级造价工程师职业资格考试", "mappingKey": "Z"},
+        {"code": "FDGJS", "value": "房地产估价师职业资格考试", "mappingKey": "F"},
+        {"code": "ERJZ", "value": "二级建造师职业资格考试", "mappingKey": "B"},
+        {"code": "ERJZ_ADDITIONAL", "value": "二级建造师增项专业考试", "mappingKey": "B"},
+        {"code": "ERZJ_ADDITIONAL", "value": "二级造价工程师增项专业考试", "mappingKey": "Z"}
+      ]
+    },
+    {
+      "type": "CERT_TYPE",
+      "cnName": "证书类型",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql；证书规则配置与考试科目标准名称查询使用字典键)",
+      "items": [
+        {"code": "FDGJS", "value": "中华人民共和国房地产估价师职业资格证书"},
+        {"code": "ERZJ", "value": "中华人民共和国二级造价工程师职业资格证书"},
+        {"code": "ERJZ", "value": "中华人民共和国二级建造师执业资格证书"}
+      ]
+    },
+    {
+      "type": "EXAM_LEVEL",
+      "cnName": "考试层级",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql)",
+      "items": [
+        {"code": "PROVINCE", "value": "省级"},
+        {"code": "NATIONAL", "value": "国家级"}
+      ]
+    },
+    {
+      "type": "NOTICE_TYPE",
+      "cnName": "公告类型",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql)",
+      "items": [
+        {"code": "POLICY", "value": "政策通知"},
+        {"code": "EXAM", "value": "考务通知"},
+        {"code": "OTHER", "value": "其他"}
+      ]
+    },
+    {
+      "type": "SUBJECT_NATURE",
+      "cnName": "科目性质",
+      "storage": "复用 common/dict：T_DICT_TYPE + T_DICT_VALUE (exam/dict-ddl.sql)",
+      "items": [
+        {"code": "PUBLIC", "value": "公共科目"},
+        {"code": "MAJOR", "value": "专业科目"}
+      ]
+    },
+    {
+      "type": "AREA",
+      "cnName": "地区(省/市/区三级联动)",
+      "storage": "复用 common/dict：T_DICT_VALUE 以 PARENT_KEY/DEPTH/FULL_CODE 构建三级树(exam/dict-ddl.sql)；个人端通讯地址/报名地区使用",
+      "items": [
+        {"code": "note", "value": "福建省地市/区县三级数据，以 exam/dict-ddl.sql 基础数据为准(固定)"}
+      ]
+    }
+  ],
+
+  "fieldMaskRules": [
+    {"field": "ID_CARD / USER_IDCARD", "rule": "保留前6后4，中间脱敏，如 1101**********1234", "scope": "列表/日志展示", "srs": "SRS 2.5 / 4章"},
+    {"field": "MOBILE / PHONE", "rule": "保留前3后4，中间4位脱敏，如 138****1234", "scope": "列表/日志展示", "srs": "SRS 2.5"}
+  ],
+
+  "valueRanges": [
+    {"field": "成绩 ORIGIN_SCORE/REVIEW_SCORE/PASS_LINE", "range": "0~150", "srs": "FR-SE-02"},
+    {"field": "证明材料 UPLOAD_COUNT", "range": "1~20", "srs": "FR-CFG-PM-01"},
+    {"field": "证明材料 MAX_SIZE_MB", "range": "1~50", "srs": "FR-CFG-PM-01"},
+    {"field": "证书规则 PASS_SUBJECT_COUNT", "range": "1~10", "srs": "FR-CRC-01"},
+    {"field": "考试文件/公告附件", "range": "≤5个，单个≤10MB", "srs": "FR-CFG-FILES-01 / FR-NOTICE-A-01"},
+    {"field": "照片/签名", "range": "照片JPG≤5MB；签名JPG/PNG≤5MB", "srs": "FR-PROFILE-02/03"},
+    {"field": "复核理由 REASON", "range": "≤2000字", "srs": "FR-SCORE-03"},
+    {"field": "状态变更原因 reason", "range": "≤100字", "srs": "FR-EP-04"},
+    {"field": "字典码 T_DICT_TYPE.CODE", "range": "同库唯一(Service 校验，重复抛『此字典码已存在!』)，非强制大写正则", "srs": "FR-DICT-01 / common.dict"},
+    {"field": "字典键/值 T_DICT_VALUE.KEY/VALUE", "range": "同字典类型下分别唯一(Service 校验，重复抛『字典键已存在!』/『字典值已存在!』)", "srs": "FR-DICT-01 / common.dict"},
+    {"field": "报考条件代码", "range": "MS/ZX 前缀自动生成", "srs": "FR-CFG-PM-01"}
+  ]
+}

@@ -1,0 +1,55 @@
+# 记忆 · 详细设计阶段（2026-06-29）
+
+> 阶段：交付流水线 PRD→SRS→概要→**详细(本阶段)**→数据库→接口→编码
+> 产物：`spec/4.详细设计.md`（v1.1）
+
+## 一、本轮核心结论
+
+1. `spec/4.详细设计.md` 已存在 v1.0 完整稿（19 个业务包 + 附录），本轮按 **SRS v2.0 / 概要 v2.1** 做**同步修订**而非重写，升级为 **v1.1**。
+2. 详细设计定位为**中间设计层**：仅给 Controller/Service/Mapper 局部代码示例 + 错误码 + 状态枚举 + 双库 XML；**不输出完整接口清单、不输出全量 DDL**（接口文档、数据库详设另开对话生成）。
+3. 存量隔离持续生效：`registrant-exam-manage`、`mgt/mgt-ddl.sql` 不涉及、不改。
+
+## 二、v1.1 关键修订点（决策）
+
+| # | 修订 | 内容 |
+|---|------|------|
+| ① | 报名进度状态模型 | `RegProgressEnum`（考生可见）收敛为 **3 态** `WAIT_FILL/WAIT_PAY/SUCCESS`，`SUCCESS` 终态；新增 `AdminRegProgressEnum`（考务视角 `SUCCESS/ARRANGED`）、`RegStatusEnum`（SM-01b 未报名/已报名）。 |
+| ② | 已编排为**派生态**，不新增列 | 口径：`T_REG.PROGRESS=SUCCESS` 且 `T_REG.ADMIT_TICKET='1'` → 考务展示「已编排」；考生端 PROGRESS 恒 SUCCESS、文案恒「报名成功」。**db-design 中 T_REG 仅有 PROGRESS 列，无 ADMIN_PROGRESS**，故严禁臆造列。 |
+| ③ | 错误码补齐 | `ErrorCodeEnum` 增 `30006/30007/30008/40006/60005/70004/80005`，附录 A 同步增行。 |
+| ④ | 新增 0.10 全局展示规则落地 | 脱敏 GR-01（VO 层）、按单位过滤 GR-02（DATA_SCOPE 注入 + @CheckLevelOwner）、排序 GR-03（Service 固定默认排序）。 |
+| ⑤ | SRS 章节交叉引用同步 | 全局规则=3、功能=4、数据=5、操作=6、状态机=7、异常=8、验收=9、约束=10、联动=11；正文 `SRS 5.1→6.1`、`对齐 SRS 6.3→8.3`、`联动 9.x→11.x`（附录 B 联动列、正文 P4/准考证/电子证照派生处）。 |
+
+## 三、固定工程约定（编码直接复用）
+
+- 统一返回 `Result<T>` + `ResultFactory`，**成功 code=1 / 失败 code=0**（对齐 `gaia-commons` 现有基建，SRS 8.1 示例 code=0 视为笔误）。
+- 业务异常 `BusinessException(int code,String msg)` + `GlobalExceptionHandle`（复用）。
+- 主键应用层 `IdGeneratorUtil.uuid()`；分页 MP 插件按 `DbType`；**禁手写 ROWNUM、禁序列**。
+- 防重 `@RepeatSubmit`（仅报名提交/缴费/信息修改申请/成绩复核申请 4 个写接口强制）+ Redis SETNX。
+- 端物理隔离：`personal.**`(/personal) 与 `admin.**`(/admin) 两套 Controller；**全局仅 GET/POST**。
+- 联动禁缓存（DF-02）：主管端配置→个人端渲染实时查库。
+
+## 四、五大核心场景（已落地原子步骤 + Mermaid）
+
+| 场景 | 接口 | 关键状态流转 | 溯源 |
+|------|------|--------------|------|
+| 报名提交 | `POST /personal/registration/submit` | WAIT_FILL→WAIT_PAY | OP-REG-01 / 2.2-2.3 |
+| 缴费下单+回调 | `/pay` `/pay/callback` | WAIT_PAY→（下单 UNPAID）→PAID→SUCCESS；金额后端重算防篡改(40004)、订单维度幂等 | OP-REG-02 / 2.4-2.5 |
+| 信息修改审核 | `POST /admin/info-modify-accept/audit` | 仅 PASS/NO_NEED 字段回写 T_REG(DF-04)；REJECT 不回写 | OP-IMA-01 / 11.2-11.3 |
+| 成绩复核申请 | `POST /personal/score/review/apply` | PENDING；窗口+不合格科目+未申请校验(60002) | FR-SCORE-03 / 4.2-4.3 |
+| 考试项目发布 | `POST /admin/exam-project/publish` | 仅 CUSTOMIZING→PUBLISHED；6 配置锁定(30002) | OP-EP-01 / 8.2-8.4 |
+
+## 五、双库（Oracle 12c / 达梦 DM8）SQL 约定
+
+- 关联更新用 `EXISTS` 子查询规避库差异 UPDATE-JOIN；`NVL`/`||`/`SYSDATE`/`CLOB`/`CHAR(1)='1'/'0'`。
+- 统计类用 `CASE WHEN + NVL`，模糊查询参数化占位防注入；上线前达梦环境回归全部 Mapper XML。
+
+## 六、不可变约束（持续红线）
+
+1. 不新增业务，全部可溯源 SRS FR/DF/OP/ERR。
+2. 管理端复用表以 `mgt/mgt-ddl.sql` 为准，禁改禁加；`registrant-exam-manage` 不涉及。
+3. 端物理隔离 + 仅 GET/POST + 已编排对外显示「报名成功」。
+
+## 七、下一步
+
+- 接口设计文档：以各 Controller 片段 + 附录 A 错误码为素材，输出完整契约（仅 GET/POST）。
+- 数据库详细设计文档：以 PO 字段 + 0.6 状态枚举 + 0.8 双库约定为素材，输出业务表 DDL/索引（独立于 mgt-ddl）。
